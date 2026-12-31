@@ -213,6 +213,7 @@ static __attribute__((noinline)) bool start_api(void)
         .model = CONFIG_IDF_TARGET,
         .project_name = "example.idf_demo",
         .project_version = "0.2.0",
+        .esphome_version = "IDF-API 2026.12.0",
         .encryption_key = CONFIG_EXAMPLE_API_ENCRYPTION_KEY[0] ? CONFIG_EXAMPLE_API_ENCRYPTION_KEY : NULL,
         .sync_clock = true,
         .on_clock = on_clock,
