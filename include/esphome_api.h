@@ -235,6 +235,22 @@ typedef struct {
     void *ctx;
 } esphome_api_cover_config_t;
 
+#define ESPHOME_API_SELECT_MAX_OPTIONS 16
+
+/**
+ * Called when Home Assistant picks an option; option is one of the configured
+ * names. Runs on the server thread. Report it with esphome_api_select_publish().
+ */
+typedef void (*esphome_api_select_cb_t)(esphome_api_entity_t *select, const char *option, void *ctx);
+
+typedef struct {
+    esphome_api_entity_config_t entity; /**< device_class is not used for selects. */
+    /** Option names, copied; unused slots stay NULL. */
+    const char *options[ESPHOME_API_SELECT_MAX_OPTIONS];
+    esphome_api_select_cb_t on_command;
+    void *ctx;
+} esphome_api_select_config_t;
+
 /** Sets the device identity. Call once, before anything else. Returns 0 or -1. */
 int esphome_api_init(const esphome_api_config_t *config);
 
@@ -254,6 +270,7 @@ esphome_api_entity_t *esphome_api_add_switch(const esphome_api_switch_config_t *
 esphome_api_entity_t *esphome_api_add_number(const esphome_api_number_config_t *config);
 esphome_api_entity_t *esphome_api_add_button(const esphome_api_button_config_t *config);
 esphome_api_entity_t *esphome_api_add_text_sensor(const esphome_api_entity_config_t *config);
+esphome_api_entity_t *esphome_api_add_select(const esphome_api_select_config_t *config);
 esphome_api_entity_t *esphome_api_add_light(const esphome_api_light_config_t *config);
 esphome_api_entity_t *esphome_api_add_cover(const esphome_api_cover_config_t *config);
 
@@ -275,6 +292,8 @@ void esphome_api_switch_publish(esphome_api_entity_t *sw, bool state);
 void esphome_api_number_publish(esphome_api_entity_t *number, float value);
 /** The text is copied; anything beyond 255 bytes is cut off. */
 void esphome_api_text_sensor_publish(esphome_api_entity_t *text_sensor, const char *text);
+/** Ignored unless option is one of the select's configured options. */
+void esphome_api_select_publish(esphome_api_entity_t *select, const char *option);
 void esphome_api_light_publish(esphome_api_entity_t *light, const esphome_api_light_state_t *state);
 void esphome_api_cover_publish(esphome_api_entity_t *cover, const esphome_api_cover_state_t *state);
 

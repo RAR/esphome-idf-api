@@ -21,6 +21,12 @@ static void on_number(esphome_api_entity_t *number, float value, void *ctx)
     esphome_api_number_publish(number, value);
 }
 
+static void on_select(esphome_api_entity_t *select, const char *option, void *ctx)
+{
+    (void)ctx;
+    esphome_api_select_publish(select, option);
+}
+
 /* Applies a light command the way a real driver would: only what was asked. */
 static void on_light(esphome_api_entity_t *light, const esphome_api_light_command_t *cmd, void *ctx)
 {
@@ -157,9 +163,20 @@ int main(int argc, char **argv)
         .supports_stop = true,
         .on_command = on_cover,
     });
-    if (!lamp || !plain_light || !blind) {
+    esphome_api_entity_t *mode = esphome_api_add_select(&(esphome_api_select_config_t){
+        .entity = { .name = "Mode", .category = ESPHOME_API_CATEGORY_CONFIG },
+        .options = { "Eco", "Comfort", "Boost" },
+        .on_command = on_select,
+    });
+    if (!lamp || !plain_light || !blind || !mode) {
         return 1;
     }
+    /* A select without options is refused, and so is publishing an option it does not have. */
+    if (esphome_api_add_select(&(esphome_api_select_config_t){ .entity = { .name = "Empty" } })) {
+        return 1;
+    }
+    esphome_api_select_publish(mode, "Turbo");
+    esphome_api_select_publish(mode, "Eco");
     if (!temp || !offset || !door || !never || !relay || !level || !button || !status) {
         return 1;
     }

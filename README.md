@@ -14,10 +14,10 @@ contains no ESPHome source code and does not depend on the ESPHome framework.
 |---|---|
 | Plaintext transport | Done |
 | Noise encryption (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) | Done |
-| Sensor, binary sensor, text sensor, switch, number, button, light, cover | Done |
+| Sensor, binary sensor, text sensor, switch, number, select, button, light, cover | Done |
 | Adding entities after start | Done |
 | mDNS advertisement (`_esphomelib._tcp`) | Done |
-| Climate, fan, select and other entity types; logs, time, actions | Not implemented |
+| Climate, fan and other entity types; logs, time, actions | Not implemented |
 | Removing entities | Not implemented |
 
 The protocol core is tested on a desktop host against `aioesphomeapi`, the

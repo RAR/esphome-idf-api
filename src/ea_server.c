@@ -80,6 +80,9 @@ enum {
     MSG_LIST_ENTITIES_NUMBER = 49,
     MSG_NUMBER_STATE = 50,
     MSG_NUMBER_COMMAND = 51,
+    MSG_LIST_ENTITIES_SELECT = 52,
+    MSG_SELECT_STATE = 53,
+    MSG_SELECT_COMMAND = 54,
     MSG_LIST_ENTITIES_BUTTON = 61,
     MSG_BUTTON_COMMAND = 62,
     MSG_DEVICE_CAPABILITIES_REQUEST = 149,
@@ -95,6 +98,7 @@ typedef enum {
     EA_TEXT_SENSOR,
     EA_LIGHT,
     EA_COVER,
+    EA_SELECT,
 } ea_entity_type_t;
 
 /* Extra data of the larger entity types, allocated only for those. */
@@ -147,16 +151,18 @@ struct esphome_api_entity {
         esphome_api_button_cb_t on_press;
         esphome_api_light_cb_t on_light;
         esphome_api_cover_cb_t on_cover;
+        esphome_api_select_cb_t on_select;
     } cb;
     void *ctx;
     ea_light_t *light;
     ea_cover_t *cover;
+    char **options; /* selects: ESPHOME_API_SELECT_MAX_OPTIONS slots, NULL after the last */
 
     /* Guarded by s_lock. */
     bool has_state;
     float value; /* sensors and numbers */
     bool on;     /* binary sensors and switches */
-    char *text;  /* text sensors */
+    char *text;  /* text sensors and selects */
     uint32_t dirty; /* one bit per client slot that still needs this state */
 };
 
@@ -445,6 +451,15 @@ static void encode_list_entity(ea_pb_writer_t *w, const esphome_api_entity_t *e,
         ea_pb_put_varint(w, 7, (uint64_t)e->category);
         ea_pb_put_string(w, 8, e->device_class);
         break;
+    case EA_SELECT:
+        *type = MSG_LIST_ENTITIES_SELECT;
+        ea_pb_put_string(w, 5, e->icon);
+        for (size_t i = 0; i < ESPHOME_API_SELECT_MAX_OPTIONS && e->options[i]; i++) {
+            ea_pb_put_string(w, 6, e->options[i]);
+        }
+        ea_pb_put_bool(w, 7, e->disabled_by_default);
+        ea_pb_put_varint(w, 8, (uint64_t)e->category);
+        break;
     case EA_LIGHT:
         *type = MSG_LIST_ENTITIES_LIGHT;
         for (size_t i = 0; i < ESPHOME_API_LIGHT_MAX_COLOR_MODES; i++) {
@@ -499,7 +514,8 @@ static void encode_state(ea_pb_writer_t *w, const esphome_api_entity_t *e, uint3
         ea_pb_put_bool(w, 3, !e->has_state);
         break;
     case EA_TEXT_SENSOR:
-        *type = MSG_TEXT_SENSOR_STATE;
+    case EA_SELECT:
+        *type = e->type == EA_SELECT ? MSG_SELECT_STATE : MSG_TEXT_SENSOR_STATE;
         ea_pb_put_string(w, 2, e->has_state && e->text ? e->text : "");
         ea_pb_put_bool(w, 3, !e->has_state);
         break;
@@ -701,6 +717,44 @@ static void handle_cover_command(const uint8_t *data, size_t len)
     }
 }
 
+static const char *select_option(const esphome_api_entity_t *e, const char *name, size_t len)
+{
+    for (size_t i = 0; i < ESPHOME_API_SELECT_MAX_OPTIONS && e->options[i]; i++) {
+        if (strlen(e->options[i]) == len && memcmp(e->options[i], name, len) == 0) {
+            return e->options[i];
+        }
+    }
+    return NULL;
+}
+
+static void handle_select_command(const uint8_t *data, size_t len)
+{
+    uint32_t key = 0;
+    const uint8_t *name = (const uint8_t *)"";
+    size_t name_len = 0;
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        if (f.number == 1 && f.wire == EA_WIRE_FIXED32) {
+            key = (uint32_t)f.value;
+        } else if (f.number == 2 && f.wire == EA_WIRE_LEN) {
+            name = f.data;
+            name_len = f.len;
+        }
+    }
+    esphome_api_entity_t *e = find_entity(EA_SELECT, key);
+    if (!e) {
+        return;
+    }
+    const char *option = select_option(e, (const char *)name, name_len);
+    if (!option) {
+        EA_LOGW("select \"%s\": unknown option requested", e->name);
+    } else if (e->cb.on_select) {
+        e->cb.on_select(e, option, e->ctx);
+    }
+}
+
 /* Switch, number and button commands share a layout: key, then the value. */
 static void handle_command(ea_entity_type_t type, const uint8_t *data, size_t len)
 {
@@ -799,6 +853,9 @@ static void handle_message(ea_conn_t *c, uint32_t type, const uint8_t *data, siz
         break;
     case MSG_BUTTON_COMMAND:
         handle_command(EA_BUTTON, data, len);
+        break;
+    case MSG_SELECT_COMMAND:
+        handle_select_command(data, len);
         break;
     case MSG_LIGHT_COMMAND:
         handle_light_command(data, len);
@@ -1266,6 +1323,12 @@ static void entity_free(esphome_api_entity_t *e)
     }
     free(e->light);
     free(e->cover);
+    if (e->options) {
+        for (size_t i = 0; i < ESPHOME_API_SELECT_MAX_OPTIONS; i++) {
+            free(e->options[i]);
+        }
+    }
+    free(e->options);
     free(e);
 }
 
@@ -1384,6 +1447,30 @@ esphome_api_entity_t *esphome_api_add_button(const esphome_api_button_config_t *
 esphome_api_entity_t *esphome_api_add_text_sensor(const esphome_api_entity_config_t *config)
 {
     return entity_register(entity_new(EA_TEXT_SENSOR, config, NULL));
+}
+
+esphome_api_entity_t *esphome_api_add_select(const esphome_api_select_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_SELECT, &config->entity, NULL) : NULL;
+    if (!e) {
+        return NULL;
+    }
+    e->options = calloc(ESPHOME_API_SELECT_MAX_OPTIONS, sizeof(char *));
+    for (size_t i = 0; e->options && i < ESPHOME_API_SELECT_MAX_OPTIONS && config->options[i]; i++) {
+        e->options[i] = strdup(config->options[i]);
+        if (!e->options[i]) {
+            entity_free(e);
+            return NULL;
+        }
+    }
+    if (!e->options || !e->options[0]) {
+        EA_LOGE("select \"%s\" needs at least one option", e->name);
+        entity_free(e);
+        return NULL;
+    }
+    e->cb.on_select = config->on_command;
+    e->ctx = config->ctx;
+    return entity_register(e);
 }
 
 esphome_api_entity_t *esphome_api_add_light(const esphome_api_light_config_t *config)
@@ -1523,12 +1610,24 @@ void esphome_api_number_publish(esphome_api_entity_t *number, float value)
     publish(number, EA_NUMBER, value, false);
 }
 
+static void publish_text(esphome_api_entity_t *e, const char *text);
+
 void esphome_api_text_sensor_publish(esphome_api_entity_t *text_sensor, const char *text)
 {
-    esphome_api_entity_t *e = text_sensor;
-    if (!e || e->type != EA_TEXT_SENSOR || !text) {
-        return;
+    if (text_sensor && text_sensor->type == EA_TEXT_SENSOR && text) {
+        publish_text(text_sensor, text);
     }
+}
+
+void esphome_api_select_publish(esphome_api_entity_t *select, const char *option)
+{
+    if (select && select->type == EA_SELECT && option && select_option(select, option, strlen(option))) {
+        publish_text(select, option);
+    }
+}
+
+static void publish_text(esphome_api_entity_t *e, const char *text)
+{
     size_t len = strlen(text);
     if (len > EA_TEXT_MAX) {
         len = EA_TEXT_MAX;
