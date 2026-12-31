@@ -19,6 +19,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -655,6 +656,168 @@ typedef struct {
     void *ctx;
 } esphome_api_update_config_t;
 
+/** Values match ESPHome's WaterHeaterMode. */
+typedef enum {
+    ESPHOME_API_WATER_HEATER_MODE_OFF = 0,
+    ESPHOME_API_WATER_HEATER_MODE_ECO = 1,
+    ESPHOME_API_WATER_HEATER_MODE_ELECTRIC = 2,
+    ESPHOME_API_WATER_HEATER_MODE_PERFORMANCE = 3,
+    ESPHOME_API_WATER_HEATER_MODE_HIGH_DEMAND = 4,
+    ESPHOME_API_WATER_HEATER_MODE_HEAT_PUMP = 5,
+    ESPHOME_API_WATER_HEATER_MODE_GAS = 6,
+} esphome_api_water_heater_mode_t;
+
+/** Temperatures are in °C. Parts the device does not support are ignored. */
+typedef struct {
+    esphome_api_water_heater_mode_t mode;
+    float current_temperature;
+    float target_temperature;
+    float target_temperature_low;
+    float target_temperature_high;
+    bool away;
+    bool on;
+} esphome_api_water_heater_state_t;
+
+/** Only the parts whose has_ flag is set were requested. */
+typedef struct {
+    bool has_mode;
+    esphome_api_water_heater_mode_t mode;
+    bool has_target_temperature;
+    float target_temperature;
+    bool has_target_temperature_low;
+    float target_temperature_low;
+    bool has_target_temperature_high;
+    float target_temperature_high;
+    bool has_away, away;
+    bool has_on, on;
+} esphome_api_water_heater_command_t;
+
+/** Runs on the server thread. Report the result with esphome_api_water_heater_publish(). */
+typedef void (*esphome_api_water_heater_cb_t)(esphome_api_entity_t *water_heater,
+                                              const esphome_api_water_heater_command_t *command, void *ctx);
+
+/** Needs Home Assistant 2026.2 or later. */
+typedef struct {
+    esphome_api_entity_config_t entity; /**< device_class is not used for water heaters. */
+    uint32_t modes; /**< Mask of ESPHOME_API_BIT(esphome_api_water_heater_mode_t), 0 for none. */
+    bool supports_current_temperature;
+    bool supports_two_point_target_temperature; /**< Low and high targets instead of one. */
+    bool supports_away;
+    bool supports_on_off;
+    float min_temperature;
+    float max_temperature;
+    float temperature_step;
+    esphome_api_water_heater_cb_t on_command;
+    void *ctx;
+} esphome_api_water_heater_config_t;
+
+/** Values match ESPHome's MediaPlayerState. */
+typedef enum {
+    ESPHOME_API_MEDIA_STATE_NONE = 0,
+    ESPHOME_API_MEDIA_STATE_IDLE = 1,
+    ESPHOME_API_MEDIA_STATE_PLAYING = 2,
+    ESPHOME_API_MEDIA_STATE_PAUSED = 3,
+    ESPHOME_API_MEDIA_STATE_ANNOUNCING = 4,
+    ESPHOME_API_MEDIA_STATE_OFF = 5,
+    ESPHOME_API_MEDIA_STATE_ON = 6,
+} esphome_api_media_state_t;
+
+/** Values match ESPHome's MediaPlayerCommand. */
+typedef enum {
+    ESPHOME_API_MEDIA_PLAY = 0,
+    ESPHOME_API_MEDIA_PAUSE = 1,
+    ESPHOME_API_MEDIA_STOP = 2,
+    ESPHOME_API_MEDIA_MUTE = 3,
+    ESPHOME_API_MEDIA_UNMUTE = 4,
+    ESPHOME_API_MEDIA_TOGGLE = 5,
+    ESPHOME_API_MEDIA_VOLUME_UP = 6,
+    ESPHOME_API_MEDIA_VOLUME_DOWN = 7,
+    ESPHOME_API_MEDIA_ENQUEUE = 8,
+    ESPHOME_API_MEDIA_REPEAT_ONE = 9,
+    ESPHOME_API_MEDIA_REPEAT_OFF = 10,
+    ESPHOME_API_MEDIA_CLEAR_PLAYLIST = 11,
+    ESPHOME_API_MEDIA_TURN_ON = 12,
+    ESPHOME_API_MEDIA_TURN_OFF = 13,
+} esphome_api_media_command_t;
+
+/** What a media player can do; combine with |. Values match Home Assistant's. */
+typedef enum {
+    ESPHOME_API_MEDIA_FEATURE_PAUSE = 1 << 0,
+    ESPHOME_API_MEDIA_FEATURE_VOLUME_SET = 1 << 2,
+    ESPHOME_API_MEDIA_FEATURE_VOLUME_MUTE = 1 << 3,
+    ESPHOME_API_MEDIA_FEATURE_TURN_ON = 1 << 7,
+    ESPHOME_API_MEDIA_FEATURE_TURN_OFF = 1 << 8,
+    ESPHOME_API_MEDIA_FEATURE_PLAY_MEDIA = 1 << 9,
+    ESPHOME_API_MEDIA_FEATURE_VOLUME_STEP = 1 << 10,
+    ESPHOME_API_MEDIA_FEATURE_STOP = 1 << 12,
+    ESPHOME_API_MEDIA_FEATURE_CLEAR_PLAYLIST = 1 << 13,
+    ESPHOME_API_MEDIA_FEATURE_PLAY = 1 << 14,
+    ESPHOME_API_MEDIA_FEATURE_BROWSE_MEDIA = 1 << 17,
+    ESPHOME_API_MEDIA_FEATURE_REPEAT_SET = 1 << 18,
+    ESPHOME_API_MEDIA_FEATURE_MEDIA_ANNOUNCE = 1 << 20,
+    ESPHOME_API_MEDIA_FEATURE_MEDIA_ENQUEUE = 1 << 21,
+} esphome_api_media_feature_t;
+
+#define ESPHOME_API_MEDIA_MAX_FORMATS 4
+
+/**
+ * An audio format the player can decode. When any are listed, Home Assistant
+ * converts media to one of them before handing over the URL.
+ */
+typedef struct {
+    const char *format;    /**< "flac", "wav", "mp3"...; NULL ends the list. Under 16 bytes. */
+    uint32_t sample_rate;  /**< In Hz. */
+    uint8_t num_channels;
+    uint8_t sample_bytes;  /**< Bytes per sample, for example 2 for 16-bit. */
+    bool for_announcements; /**< Used for announcements instead of ordinary media. */
+} esphome_api_media_format_t;
+
+typedef struct {
+    esphome_api_media_state_t state;
+    float volume; /**< 0..1 */
+    bool muted;
+} esphome_api_media_player_state_t;
+
+/** Only the parts whose has_ flag is set were requested. */
+typedef struct {
+    bool has_command;
+    esphome_api_media_command_t command;
+    bool has_volume;
+    float volume;
+    bool has_media_url;
+    const char *media_url; /**< What to play; valid only during the callback. */
+    bool announcement;     /**< Play media_url over whatever is playing, then resume. */
+} esphome_api_media_player_command_t;
+
+/**
+ * Runs on the server thread. Fetching and playing the media is the
+ * application's job. Report changes with esphome_api_media_player_publish().
+ */
+typedef void (*esphome_api_media_player_cb_t)(esphome_api_entity_t *media_player,
+                                              const esphome_api_media_player_command_t *command, void *ctx);
+
+typedef struct {
+    esphome_api_entity_config_t entity; /**< device_class is not used for media players. */
+    uint32_t features; /**< Mask of esphome_api_media_feature_t. */
+    esphome_api_media_format_t formats[ESPHOME_API_MEDIA_MAX_FORMATS];
+    esphome_api_media_player_cb_t on_command;
+    void *ctx;
+} esphome_api_media_player_config_t;
+
+/**
+ * Called when a client wants a picture from the device's cameras: one image,
+ * or (stream) images for the next five seconds; clients repeat the request to
+ * keep a stream going. Runs on the server thread, so only start the capture
+ * here; hand the result to esphome_api_camera_publish() from any thread.
+ */
+typedef void (*esphome_api_camera_cb_t)(esphome_api_entity_t *camera, bool stream, void *ctx);
+
+typedef struct {
+    esphome_api_entity_config_t entity; /**< device_class is not used for cameras. */
+    esphome_api_camera_cb_t on_request; /**< Optional; esphome_api_camera_wanted() can be polled instead. */
+    void *ctx;
+} esphome_api_camera_config_t;
+
 /** Sets the device identity. Call once, before anything else. Returns 0 or -1. */
 int esphome_api_init(const esphome_api_config_t *config);
 
@@ -689,6 +852,9 @@ esphome_api_entity_t *esphome_api_add_time(const esphome_api_time_config_t *conf
 esphome_api_entity_t *esphome_api_add_datetime(const esphome_api_datetime_config_t *config);
 esphome_api_entity_t *esphome_api_add_siren(const esphome_api_siren_config_t *config);
 esphome_api_entity_t *esphome_api_add_update(const esphome_api_update_config_t *config);
+esphome_api_entity_t *esphome_api_add_water_heater(const esphome_api_water_heater_config_t *config);
+esphome_api_entity_t *esphome_api_add_media_player(const esphome_api_media_player_config_t *config);
+esphome_api_entity_t *esphome_api_add_camera(const esphome_api_camera_config_t *config);
 
 /**
  * Starts listening and, on ESP-IDF, advertises the device over mDNS. The
@@ -727,6 +893,22 @@ void esphome_api_time_publish(esphome_api_entity_t *time, uint8_t hour, uint8_t 
 void esphome_api_datetime_publish(esphome_api_entity_t *datetime, uint32_t epoch_seconds);
 void esphome_api_siren_publish(esphome_api_entity_t *siren, bool on);
 void esphome_api_update_publish(esphome_api_entity_t *update, const esphome_api_update_state_t *state);
+void esphome_api_water_heater_publish(esphome_api_entity_t *water_heater,
+                                      const esphome_api_water_heater_state_t *state);
+void esphome_api_media_player_publish(esphome_api_entity_t *media_player,
+                                      const esphome_api_media_player_state_t *state);
+
+/**
+ * Hands a JPEG image to the clients that asked for one. The image is copied
+ * and the copy is freed once it has been sent; if no client is waiting it is
+ * dropped. An image published while a client is still receiving the previous
+ * one replaces any other image waiting for that client. Returns 0, or -1 if
+ * there is no memory for the copy.
+ */
+int esphome_api_camera_publish(esphome_api_entity_t *camera, const void *jpeg, size_t len);
+
+/** True while some client is waiting for a camera image or streaming. */
+bool esphome_api_camera_wanted(void);
 
 /**
  * Sends an event to the clients connected right now; type must be one of the

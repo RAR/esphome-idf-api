@@ -15,6 +15,9 @@ from pathlib import Path
 from aioesphomeapi import (
     APIClient,
     APIVersion,
+    CameraInfo,
+    MediaPlayerInfo,
+    WaterHeaterInfo,
     AlarmControlPanelInfo,
     DateInfo,
     DateTimeInfo,
@@ -48,7 +51,7 @@ INITIAL = sorted(
     ["Add Entities", "Blind", "Front Door", "Lamp", "Level", "Mode", "Never Published", "Offset"]
     + ["Plain Light", "Relay", "Status", "Temperature", "Thermostat", "Plain Climate", "Ceiling Fan"]
     + ["Front Lock", "Plain Lock", "Water Valve", "Label", "Doorbell"]
-    + ["House Alarm", "Holiday", "Wake Time", "Next Run", "Siren", "Firmware"]
+    + ["House Alarm", "Holiday", "Wake Time", "Next Run", "Siren", "Firmware", "Boiler", "Speaker", "Camera"]
 )
 BINARY = Path(__file__).parent / "build" / "host_test"
 
@@ -145,9 +148,9 @@ async def run(psk):
     client.subscribe_states(on_state)
     # The button has no state; the blind and the plain light have not published one.
     # Nor have the fan, the valve, the siren and the alarm panel, and an event is not a state.
-    await wait_for(lambda: len(states) == 18, "initial states")
+    await wait_for(lambda: len(states) == 20, "initial states")
     await asyncio.sleep(0.1)
-    assert len(states) == 18, sorted(type(s).__name__ for s in states.values())
+    assert len(states) == 20, sorted(type(s).__name__ for s in states.values())
     mode = by_name["Mode"]
     assert mode.options == ["Eco", "Comfort", "Boost"] and states[mode.key].state == "Eco"
     st = states[lamp.key]
@@ -366,14 +369,69 @@ async def run(psk):
     assert st.has_progress and st.progress == 40.0 and st.title == "", st
     print("alarm, date, time, siren and update ok")
 
+    boiler = by_name["Boiler"]
+    assert isinstance(boiler, WaterHeaterInfo) and [int(m) for m in boiler.supported_modes] == [0, 1, 6], boiler
+    assert (boiler.min_temperature, boiler.max_temperature, boiler.target_temperature_step) == (30.0, 65.0, 1.0)
+    # current temperature, target temperature, operation mode, away, on/off
+    assert boiler.supported_features == 1 | 2 | 4 | 8 | 16, boiler
+    assert states[boiler.key].missing_state
+    client.water_heater_command(boiler.key, mode=6, target_temperature=55.0, on=True)
+    await wait_for(lambda: not states[boiler.key].missing_state, "water heater state")
+    st = states[boiler.key]
+    assert (int(st.mode), st.target_temperature, st.current_temperature, st.state) == (6, 55.0, 48.0, 2), st
+    client.water_heater_command(boiler.key, away=True)
+    await wait_for(lambda: states[boiler.key].state == 3, "water heater away")
+    client.water_heater_command(boiler.key, on=False, away=False)
+    await wait_for(lambda: states[boiler.key].state == 0, "water heater off")
+    assert int(states[boiler.key].mode) == 6 and states[boiler.key].target_temperature == 55.0
+
+    speaker = by_name["Speaker"]
+    assert isinstance(speaker, MediaPlayerInfo) and speaker.supports_pause, speaker
+    assert speaker.feature_flags == (1 << 9) | 1 | (1 << 12) | 4 | 8 | (1 << 20), speaker
+    fmts = [(f.format, f.sample_rate, f.num_channels, int(f.purpose), f.sample_bytes) for f in speaker.supported_formats]
+    assert fmts == [("flac", 48000, 2, 0, 2), ("wav", 16000, 1, 1, 2)], fmts
+    assert int(states[speaker.key].state) == 0
+    url = "http://192.0.2.1:8123/api/esphome/ffmpeg_proxy/device/" + "a" * 64 + ".flac"
+    client.media_player_command(speaker.key, media_url=url, volume=0.25)
+    await wait_for(lambda: int(states[speaker.key].state) == 2, "media playing")
+    assert states[speaker.key].volume == 0.25 and not states[speaker.key].muted
+    await wait_for(lambda: states[status.key].state == "play " + url, "media url")
+    client.media_player_command(speaker.key, command=1)
+    await wait_for(lambda: int(states[speaker.key].state) == 3, "media paused")
+    client.media_player_command(speaker.key, command=3)
+    await wait_for(lambda: states[speaker.key].muted, "media muted")
+    client.media_player_command(speaker.key, media_url="http://192.0.2.1/tts.wav", announcement=True)
+    await wait_for(lambda: int(states[speaker.key].state) == 4, "announcement")
+    await wait_for(lambda: states[status.key].state == "announce http://192.0.2.1/tts.wav", "announcement url")
+    client.media_player_command(speaker.key, command=2)
+    await wait_for(lambda: int(states[speaker.key].state) == 1, "media stopped")
+
+    def image(n):
+        return bytes((i + n) % 251 for i in range(n))
+
+    camera = by_name["Camera"]
+    assert isinstance(camera, CameraInfo) and camera.icon == "mdi:camera", camera
+    assert camera.key not in states
+    client.request_single_image()
+    await wait_for(lambda: camera.key in states, "camera image")
+    assert states[camera.key].data == image(5000), len(states[camera.key].data)
+    await asyncio.sleep(0.5)
+    assert sum(1 for s in history if s.key == camera.key) == 1, "one request, one image"
+    client.request_image_stream()
+    await wait_for(lambda: sum(1 for s in history if s.key == camera.key) >= 4, "camera stream")
+    assert all(s.data == image(3000) for s in history if s.key == camera.key and len(s.data) != 5000)
+    assert sum(1 for s in history if s.key == camera.key and len(s.data) == 5000) == 1
+    print("water heater, media player and camera ok")
+
     # A second client gets its own full set of states.
     second = APIClient("127.0.0.1", PORT, None, noise_psk=psk)
     await second.connect(login=True)
     second_states = {}
     second.subscribe_states(lambda st: second_states.__setitem__(st.key, st))
-    await wait_for(lambda: len(second_states) == 23, "second client states")
-    await asyncio.sleep(0.1)
-    assert len(second_states) == 23 and bell.key not in second_states, "an old event reached a new client"
+    await wait_for(lambda: len(second_states) == 25, "second client states")
+    await asyncio.sleep(0.5)
+    assert camera.key not in second_states, "an image reached a client that did not ask"
+    assert len(second_states) == 25 and bell.key not in second_states, "an old event reached a new client"
     assert int(second_states[thermo.key].mode) == 0 and second_states[fan.key].preset_mode == "Breeze"
     assert second_states[blind.key].position == 0.0 and second_states[lamp.key].state is False
     assert math.isclose(second_states[level.key].state, 12.5)
@@ -393,7 +451,7 @@ async def run(psk):
     assert sorted(by_name) == sorted(INITIAL + ["Late Sensor", "Late Text"]), by_name
     again_states = {}
     again.subscribe_states(lambda st: again_states.__setitem__(st.key, st))
-    await wait_for(lambda: len(again_states) == 25, "states after adding entities")
+    await wait_for(lambda: len(again_states) == 27, "states after adding entities")
     assert math.isclose(again_states[by_name["Late Sensor"].key].state, 7.0)
     assert again_states[by_name["Late Text"].key].missing_state
     await again.disconnect()

@@ -16,10 +16,11 @@ contains no ESPHome source code and does not depend on the ESPHome framework.
 | Noise encryption (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) | Done |
 | Sensor, binary sensor, text sensor, switch, number, select, text, button, event | Done |
 | Light, cover, valve, fan, climate, lock, siren, alarm control panel | Done |
-| Date, time, datetime, update | Done |
+| Date, time, datetime, update, water heater | Done |
+| Media player (commands and state; playback is the application's) | Done |
+| Camera (JPEG images on request, single or stream) | Done |
 | Adding entities after start | Done |
 | mDNS advertisement (`_esphomelib._tcp`) | Done |
-| Media player, water heater, camera | Not implemented |
 | Logs, time, actions | Not implemented |
 | Removing entities | Not implemented |
 
@@ -28,7 +29,8 @@ client library Home Assistant uses, in both plaintext and encrypted mode. The
 component and `examples/basic` build without warnings for `esp32s3` on ESP-IDF
 5.5.6, and client checks pass against an ESP32-S3 in encrypted mode for the
 entity types in the example. Select, valve, siren, alarm control panel,
-date/time and update have only been run on the host.
+date/time, update, water heater, media player and camera have only been run
+on the host.
 The same board has been added to Home Assistant's ESPHome integration both in
 plaintext and with an encryption key.
 ESP-IDF 6 is untested.
@@ -139,6 +141,14 @@ complete project.
 - An event is sent to the clients connected when it fires and is not stored.
   Two events on one entity within the poll interval are merged into the later
   one, so do not rely on it for bursts.
+- A media player command hands the application a URL; fetching, decoding and
+  playing it is the application's job. Commands larger than the 512-byte
+  receive buffer, which bounds the URL length, are skipped.
+- Camera images are sent only to clients that asked. Poll
+  `esphome_api_camera_wanted()` (or use the request callback), capture a JPEG
+  and pass it to `esphome_api_camera_publish()`, which copies it; the copy is
+  freed once sent. Images go out in 1 kB messages, so this suits small frames
+  rather than high frame rates.
 - Date and time commands are range-checked (month 1..12, day 1..31, hour
   0..23) but not checked against the calendar.
 - Options (client slots, entity limit, stack size, mDNS, encryption support)

@@ -247,6 +247,74 @@ static void on_update(esphome_api_entity_t *update, esphome_api_update_command_t
     }
 }
 
+static void on_water_heater(esphome_api_entity_t *heater, const esphome_api_water_heater_command_t *cmd, void *ctx)
+{
+    static esphome_api_water_heater_state_t st = { .current_temperature = 48.0f };
+    (void)ctx;
+    if (cmd->has_mode) {
+        st.mode = cmd->mode;
+    }
+    if (cmd->has_target_temperature) {
+        st.target_temperature = cmd->target_temperature;
+    }
+    if (cmd->has_away) {
+        st.away = cmd->away;
+    }
+    if (cmd->has_on) {
+        st.on = cmd->on;
+    }
+    esphome_api_water_heater_publish(heater, &st);
+}
+
+/* The status text sensor shows what the player was asked to play. */
+static void on_media_player(esphome_api_entity_t *player, const esphome_api_media_player_command_t *cmd, void *ctx)
+{
+    static esphome_api_media_player_state_t st = { .state = ESPHOME_API_MEDIA_STATE_IDLE, .volume = 0.5f };
+    if (cmd->has_volume) {
+        st.volume = cmd->volume;
+    }
+    if (cmd->has_media_url) {
+        char text[200];
+        snprintf(text, sizeof(text), "%s %s", cmd->announcement ? "announce" : "play", cmd->media_url);
+        esphome_api_text_sensor_publish(ctx, text);
+        st.state = cmd->announcement ? ESPHOME_API_MEDIA_STATE_ANNOUNCING : ESPHOME_API_MEDIA_STATE_PLAYING;
+    }
+    if (cmd->has_command) {
+        switch (cmd->command) {
+        case ESPHOME_API_MEDIA_PAUSE: st.state = ESPHOME_API_MEDIA_STATE_PAUSED; break;
+        case ESPHOME_API_MEDIA_STOP: st.state = ESPHOME_API_MEDIA_STATE_IDLE; break;
+        case ESPHOME_API_MEDIA_MUTE: st.muted = true; break;
+        case ESPHOME_API_MEDIA_UNMUTE: st.muted = false; break;
+        default: break;
+        }
+    }
+    esphome_api_media_player_publish(player, &st);
+}
+
+static volatile int s_streaming;
+
+/* A test image: byte i of an image of len bytes is (i + len) % 251. */
+static void publish_image(esphome_api_entity_t *camera, size_t len)
+{
+    uint8_t *image = malloc(len);
+    for (size_t i = 0; i < len; i++) {
+        image[i] = (uint8_t)((i + len) % 251);
+    }
+    esphome_api_camera_publish(camera, image, len);
+    free(image);
+}
+
+/* One 5000-byte image for a single request; the main loop feeds streams with 3000-byte images. */
+static void on_camera(esphome_api_entity_t *camera, bool stream, void *ctx)
+{
+    (void)ctx;
+    if (stream) {
+        s_streaming = 1;
+    } else {
+        publish_image(camera, 5000);
+    }
+}
+
 /* Pressing the button adds two entities while clients are connected. */
 static void on_press(esphome_api_entity_t *button, void *ctx)
 {
@@ -443,6 +511,37 @@ int main(int argc, char **argv)
     if (!alarm || !date || !alarm_time || !datetime || !siren || !update) {
         return 1;
     }
+    esphome_api_entity_t *boiler = esphome_api_add_water_heater(&(esphome_api_water_heater_config_t){
+        .entity = { .name = "Boiler" },
+        .modes = ESPHOME_API_BIT(ESPHOME_API_WATER_HEATER_MODE_OFF) | ESPHOME_API_BIT(ESPHOME_API_WATER_HEATER_MODE_ECO) |
+                 ESPHOME_API_BIT(ESPHOME_API_WATER_HEATER_MODE_GAS),
+        .supports_current_temperature = true,
+        .supports_away = true,
+        .supports_on_off = true,
+        .min_temperature = 30.0f,
+        .max_temperature = 65.0f,
+        .temperature_step = 1.0f,
+        .on_command = on_water_heater,
+    });
+    esphome_api_entity_t *speaker = esphome_api_add_media_player(&(esphome_api_media_player_config_t){
+        .entity = { .name = "Speaker" },
+        .features = ESPHOME_API_MEDIA_FEATURE_PLAY_MEDIA | ESPHOME_API_MEDIA_FEATURE_PAUSE |
+                    ESPHOME_API_MEDIA_FEATURE_STOP | ESPHOME_API_MEDIA_FEATURE_VOLUME_SET |
+                    ESPHOME_API_MEDIA_FEATURE_VOLUME_MUTE | ESPHOME_API_MEDIA_FEATURE_MEDIA_ANNOUNCE,
+        .formats = {
+            { .format = "flac", .sample_rate = 48000, .num_channels = 2, .sample_bytes = 2 },
+            { .format = "wav", .sample_rate = 16000, .num_channels = 1, .sample_bytes = 2, .for_announcements = true },
+        },
+        .on_command = on_media_player,
+        .ctx = status,
+    });
+    esphome_api_entity_t *camera = esphome_api_add_camera(&(esphome_api_camera_config_t){
+        .entity = { .name = "Camera", .icon = "mdi:camera" },
+        .on_request = on_camera,
+    });
+    if (!boiler || !speaker || !camera) {
+        return 1;
+    }
     /* Out of range, so ignored. */
     esphome_api_date_publish(date, 2026, 13, 1);
     esphome_api_time_publish(alarm_time, 24, 0, 0);
@@ -484,6 +583,9 @@ int main(int argc, char **argv)
     for (int i = 0;; i++) {
         esphome_api_sensor_publish(temp, 20.0f + (float)(i % 50) * 0.1f);
         esphome_api_binary_sensor_publish(door, (i / 5) % 2);
+        if (s_streaming && esphome_api_camera_wanted()) {
+            publish_image(camera, 3000);
+        }
         usleep(200000);
     }
 }

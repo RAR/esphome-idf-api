@@ -36,6 +36,9 @@
 #define EA_MSG_MAX 1024
 #define EA_FRAME_OVERHEAD 24 /* most a frame adds: Noise header, inner header and tag */
 #define EA_TEXT_MAX 255      /* longest text sensor state, in bytes */
+#define EA_CAMERA_REQUEST_MS 5000      /* how long a request for camera images stays open */
+#define EA_CAMERA_CHUNK (EA_MSG_MAX - 16) /* image bytes per message */
+#define EA_CAMERA_CHUNKS_PER_PASS 32
 #define EA_RELIST_DELAY_MS 500
 
 #define EA_KEEPALIVE_MS 60000       /* ping a client that has been silent this long */
@@ -80,6 +83,9 @@ enum {
     MSG_FAN_COMMAND = 31,
     MSG_LIGHT_COMMAND = 32,
     MSG_SWITCH_COMMAND = 33,
+    MSG_LIST_ENTITIES_CAMERA = 43,
+    MSG_CAMERA_IMAGE = 44,
+    MSG_CAMERA_IMAGE_REQUEST = 45,
     MSG_LIST_ENTITIES_CLIMATE = 46,
     MSG_CLIMATE_STATE = 47,
     MSG_CLIMATE_COMMAND = 48,
@@ -97,6 +103,9 @@ enum {
     MSG_LOCK_COMMAND = 60,
     MSG_LIST_ENTITIES_BUTTON = 61,
     MSG_BUTTON_COMMAND = 62,
+    MSG_LIST_ENTITIES_MEDIA_PLAYER = 63,
+    MSG_MEDIA_PLAYER_STATE = 64,
+    MSG_MEDIA_PLAYER_COMMAND = 65,
     MSG_LIST_ENTITIES_ALARM = 94,
     MSG_ALARM_STATE = 95,
     MSG_ALARM_COMMAND = 96,
@@ -120,6 +129,9 @@ enum {
     MSG_LIST_ENTITIES_UPDATE = 116,
     MSG_UPDATE_STATE = 117,
     MSG_UPDATE_COMMAND = 118,
+    MSG_LIST_ENTITIES_WATER_HEATER = 132,
+    MSG_WATER_HEATER_STATE = 133,
+    MSG_WATER_HEATER_COMMAND = 134,
     MSG_DEVICE_CAPABILITIES_REQUEST = 149,
     MSG_DEVICE_CAPABILITIES_RESPONSE = 150,
 };
@@ -146,6 +158,9 @@ typedef enum {
     EA_DATETIME,
     EA_SIREN,
     EA_UPDATE,
+    EA_WATER_HEATER,
+    EA_MEDIA_PLAYER,
+    EA_CAMERA,
 } ea_entity_type_t;
 
 /* Extra data of the larger entity types, allocated only for those. */
@@ -213,6 +228,49 @@ typedef struct {
     float progress;
 } ea_update_t;
 
+/* Bits of ListEntitiesWaterHeaterResponse.supported_features. */
+enum {
+    EA_WATER_HEATER_CURRENT_TEMPERATURE = 1 << 0,
+    EA_WATER_HEATER_TARGET_TEMPERATURE = 1 << 1,
+    EA_WATER_HEATER_OPERATION_MODE = 1 << 2,
+    EA_WATER_HEATER_AWAY = 1 << 3,
+    EA_WATER_HEATER_ON_OFF = 1 << 4,
+    EA_WATER_HEATER_TWO_POINT = 1 << 5,
+};
+
+/* Bits of WaterHeaterCommandRequest.has_fields, and of the state fields. */
+enum {
+    EA_WATER_HEATER_HAS_MODE = 1,
+    EA_WATER_HEATER_HAS_TARGET = 2,
+    EA_WATER_HEATER_HAS_STATE = 4, /* older form: away and on together */
+    EA_WATER_HEATER_HAS_TARGET_LOW = 8,
+    EA_WATER_HEATER_HAS_TARGET_HIGH = 16,
+    EA_WATER_HEATER_HAS_ON = 32,
+    EA_WATER_HEATER_HAS_AWAY = 64,
+    EA_WATER_HEATER_STATE_AWAY = 1,
+    EA_WATER_HEATER_STATE_ON = 2,
+};
+
+typedef struct {
+    uint32_t modes;
+    esphome_api_water_heater_state_t state; /* guarded by s_lock */
+} ea_water_heater_t;
+
+typedef struct {
+    char format[16];
+    uint32_t sample_rate;
+    uint8_t num_channels;
+    uint8_t sample_bytes;
+    bool for_announcements;
+} ea_media_format_t;
+
+/* A camera image. refs is guarded by s_lock; the rest never changes. */
+typedef struct {
+    int refs;
+    size_t len;
+    uint8_t data[];
+} ea_frame_t;
+
 _Static_assert(ESPHOME_API_SIREN_MAX_TONES <= ESPHOME_API_SELECT_MAX_OPTIONS, "tones share the options array");
 _Static_assert(ESPHOME_API_EVENT_MAX_TYPES <= ESPHOME_API_SELECT_MAX_OPTIONS, "event types share the options array");
 
@@ -247,7 +305,7 @@ struct esphome_api_entity {
     bool requires_code_to_arm;
     bool supports_duration; /* sirens */
     bool supports_volume;
-    uint32_t features; /* alarm panels */
+    uint32_t features; /* alarm panels, water heaters and media players */
     char *pattern;    /* texts: pattern; locks: code format */
     union {
         esphome_api_switch_cb_t on_switch;
@@ -267,6 +325,9 @@ struct esphome_api_entity {
         esphome_api_datetime_cb_t on_datetime;
         esphome_api_siren_cb_t on_siren;
         esphome_api_update_cb_t on_update;
+        esphome_api_water_heater_cb_t on_water_heater;
+        esphome_api_media_player_cb_t on_media_player;
+        esphome_api_camera_cb_t on_camera;
     } cb;
     void *ctx;
     ea_light_t *light;
@@ -274,14 +335,18 @@ struct esphome_api_entity {
     ea_climate_t *climate;
     ea_fan_t *fan;
     ea_update_t *update;
+    ea_water_heater_t *water_heater;
+    ea_media_format_t *formats; /* media players: ESPHOME_API_MEDIA_MAX_FORMATS slots, empty name after the last */
     /* Selects, events and sirens: ESPHOME_API_SELECT_MAX_OPTIONS slots, NULL after the last. */
     char **options;
 
     /* Guarded by s_lock. */
     bool has_state;
-    float value; /* sensors and numbers */
-    bool on;     /* binary sensors, switches and sirens */
-    uint32_t uval; /* lock and alarm state; date and time as three bytes; datetime as epoch seconds */
+    float value; /* sensors and numbers; media player volume */
+    bool on;     /* binary sensors, switches and sirens; media player mute */
+    /* Lock, alarm and media player state; date and time as three bytes; datetime as epoch seconds. */
+    uint32_t uval;
+    ea_frame_t *frame; /* cameras: an image some client in dirty has yet to pick up */
     char *text;  /* text sensors, texts, selects and the last event type */
     uint32_t dirty; /* one bit per client slot that still needs this state */
 };
@@ -297,6 +362,11 @@ typedef struct {
     bool listed;       /* has read the entity list at least once */
     size_t list_index;
     size_t known;      /* entities this client has been told about; states are sent for these only */
+    int64_t cam_single_until; /* wants one camera image until then; 0 when not */
+    int64_t cam_stream_until; /* wants camera images until then */
+    ea_frame_t *cam_frame;    /* image being sent, holding a reference */
+    size_t cam_offset;
+    uint32_t cam_key;
     int64_t last_rx_ms;
     int64_t last_tx_progress_ms;
     size_t skip; /* payload bytes of an oversized frame still to discard */
@@ -319,6 +389,7 @@ typedef struct {
     size_t entity_count;
     bool started;
     int64_t relist_at; /* when to make clients reconnect for a changed entity list; 0 if not pending */
+    bool camera_wanted;
     int client_count;
 
     int listen_fd;
@@ -394,6 +465,15 @@ static size_t entity_count(void)
 
 /* ------------------------------------------------------------ connections */
 
+/* Caller holds s_lock. */
+static void frame_unref(ea_frame_t *f)
+{
+    if (f && --f->refs == 0) {
+        free(f);
+    }
+}
+
+/* Must not be called with s_lock held. */
 static void conn_close(ea_conn_t *c)
 {
     if (c->fd < 0) {
@@ -401,6 +481,12 @@ static void conn_close(ea_conn_t *c)
     }
     close(c->fd);
     c->fd = -1;
+    if (c->cam_frame) {
+        pthread_mutex_lock(&s_lock);
+        frame_unref(c->cam_frame);
+        pthread_mutex_unlock(&s_lock);
+        c->cam_frame = NULL;
+    }
     if (c->hello) {
         pthread_mutex_lock(&s_lock);
         s->client_count--;
@@ -717,6 +803,43 @@ static void encode_list_entity(ea_pb_writer_t *w, const esphome_api_entity_t *e,
         ea_pb_put_bool(w, 9, e->supports_volume);
         ea_pb_put_varint(w, 10, (uint64_t)e->category);
         break;
+    case EA_WATER_HEATER:
+        *type = MSG_LIST_ENTITIES_WATER_HEATER;
+        ea_pb_put_string(w, 4, e->icon);
+        ea_pb_put_bool(w, 5, e->disabled_by_default);
+        ea_pb_put_varint(w, 6, (uint64_t)e->category);
+        ea_pb_put_float(w, 8, e->min_value);
+        ea_pb_put_float(w, 9, e->max_value);
+        ea_pb_put_float(w, 10, e->step);
+        put_mask(w, 11, e->water_heater->modes);
+        ea_pb_put_varint(w, 12, e->features);
+        break;
+    case EA_MEDIA_PLAYER:
+        *type = MSG_LIST_ENTITIES_MEDIA_PLAYER;
+        ea_pb_put_string(w, 5, e->icon);
+        ea_pb_put_bool(w, 6, e->disabled_by_default);
+        ea_pb_put_varint(w, 7, (uint64_t)e->category);
+        ea_pb_put_bool(w, 8, e->features & ESPHOME_API_MEDIA_FEATURE_PAUSE); /* for clients before API 1.11 */
+        for (size_t i = 0; i < ESPHOME_API_MEDIA_MAX_FORMATS && e->formats[i].format[0]; i++) {
+            const ea_media_format_t *fmt = &e->formats[i];
+            uint8_t buf[48];
+            ea_pb_writer_t sub;
+            ea_pb_writer_init(&sub, buf, sizeof(buf));
+            ea_pb_put_string(&sub, 1, fmt->format);
+            ea_pb_put_varint(&sub, 2, fmt->sample_rate);
+            ea_pb_put_varint(&sub, 3, fmt->num_channels);
+            ea_pb_put_bool(&sub, 4, fmt->for_announcements);
+            ea_pb_put_varint(&sub, 5, fmt->sample_bytes);
+            ea_pb_put_bytes(w, 9, sub.buf, sub.len);
+        }
+        ea_pb_put_varint(w, 11, e->features);
+        break;
+    case EA_CAMERA:
+        *type = MSG_LIST_ENTITIES_CAMERA;
+        ea_pb_put_bool(w, 5, e->disabled_by_default);
+        ea_pb_put_string(w, 6, e->icon);
+        ea_pb_put_varint(w, 7, (uint64_t)e->category);
+        break;
     case EA_EVENT:
         *type = MSG_LIST_ENTITIES_EVENT;
         ea_pb_put_string(w, 5, e->icon);
@@ -728,7 +851,7 @@ static void encode_list_entity(ea_pb_writer_t *w, const esphome_api_entity_t *e,
     }
 }
 
-/* Caller holds s_lock. Buttons have no state and never get here; events only after one fired. */
+/* Caller holds s_lock. Buttons and cameras never get here; events only after one fired. */
 static void encode_state(ea_pb_writer_t *w, const esphome_api_entity_t *e, uint32_t *type)
 {
     ea_pb_put_fixed32(w, 1, e->key);
@@ -868,7 +991,29 @@ static void encode_state(ea_pb_writer_t *w, const esphome_api_entity_t *e, uint3
         ea_pb_put_string(w, 10, u->release_url);
         break;
     }
+    case EA_WATER_HEATER: {
+        const esphome_api_water_heater_state_t *st = &e->water_heater->state;
+        *type = MSG_WATER_HEATER_STATE;
+        if (!e->has_state) {
+            ea_pb_put_bool(w, 9, true);
+            break;
+        }
+        ea_pb_put_float(w, 2, st->current_temperature);
+        ea_pb_put_float(w, 3, st->target_temperature);
+        ea_pb_put_varint(w, 4, (uint64_t)st->mode);
+        ea_pb_put_varint(w, 6, (st->away ? EA_WATER_HEATER_STATE_AWAY : 0) | (st->on ? EA_WATER_HEATER_STATE_ON : 0));
+        ea_pb_put_float(w, 7, st->target_temperature_low);
+        ea_pb_put_float(w, 8, st->target_temperature_high);
+        break;
+    }
+    case EA_MEDIA_PLAYER:
+        *type = MSG_MEDIA_PLAYER_STATE;
+        ea_pb_put_varint(w, 2, e->has_state ? e->uval : 0); /* 0 is "none" */
+        ea_pb_put_float(w, 3, e->value);
+        ea_pb_put_bool(w, 4, e->on);
+        break;
     case EA_BUTTON:
+    case EA_CAMERA:
         break;
     }
 }
@@ -1155,6 +1300,109 @@ static size_t utf8_length(const char *text)
     return n;
 }
 
+static void handle_water_heater_command(const uint8_t *data, size_t len)
+{
+    esphome_api_water_heater_command_t cmd = { 0 };
+    uint32_t key = 0;
+    uint32_t has = 0;
+    uint32_t flags = 0;
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        float value = f.wire == EA_WIRE_FIXED32 ? field_float(&f) : 0.0f;
+        switch (f.number) {
+        case 1: key = (uint32_t)f.value; break;
+        case 2: has = (uint32_t)f.value; break;
+        case 3: cmd.mode = (esphome_api_water_heater_mode_t)f.value; break;
+        case 4: cmd.target_temperature = value; break;
+        case 6: flags = (uint32_t)f.value; break;
+        case 7: cmd.target_temperature_low = value; break;
+        case 8: cmd.target_temperature_high = value; break;
+        default: break;
+        }
+    }
+    cmd.has_mode = has & EA_WATER_HEATER_HAS_MODE;
+    cmd.has_target_temperature = has & EA_WATER_HEATER_HAS_TARGET;
+    cmd.has_target_temperature_low = has & EA_WATER_HEATER_HAS_TARGET_LOW;
+    cmd.has_target_temperature_high = has & EA_WATER_HEATER_HAS_TARGET_HIGH;
+    cmd.has_away = has & (EA_WATER_HEATER_HAS_AWAY | EA_WATER_HEATER_HAS_STATE);
+    cmd.has_on = has & (EA_WATER_HEATER_HAS_ON | EA_WATER_HEATER_HAS_STATE);
+    cmd.away = flags & EA_WATER_HEATER_STATE_AWAY;
+    cmd.on = flags & EA_WATER_HEATER_STATE_ON;
+    esphome_api_entity_t *e = find_entity(EA_WATER_HEATER, key);
+    if (e && e->cb.on_water_heater) {
+        e->cb.on_water_heater(e, &cmd, e->ctx);
+    }
+}
+
+static void handle_media_player_command(const uint8_t *data, size_t len)
+{
+    esphome_api_media_player_command_t cmd = { 0 };
+    uint32_t key = 0;
+    /* The scratch buffer is free while a command is handled, and big enough for any URL that fits a frame. */
+    char *url = (char *)s->scratch;
+    url[0] = '\0';
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        bool flag = f.wire == EA_WIRE_VARINT && f.value != 0;
+        switch (f.number) {
+        case 1: key = (uint32_t)f.value; break;
+        case 2: cmd.has_command = flag; break;
+        case 3: cmd.command = (esphome_api_media_command_t)f.value; break;
+        case 4: cmd.has_volume = flag; break;
+        case 5: cmd.volume = f.wire == EA_WIRE_FIXED32 ? field_float(&f) : 0.0f; break;
+        case 6: cmd.has_media_url = flag; break;
+        case 7: field_string(&f, url, sizeof(s->scratch)); break;
+        case 9: cmd.announcement = flag; break;
+        default: break;
+        }
+    }
+    cmd.media_url = cmd.has_media_url ? url : NULL;
+    esphome_api_entity_t *e = find_entity(EA_MEDIA_PLAYER, key);
+    if (e && e->cb.on_media_player) {
+        e->cb.on_media_player(e, &cmd, e->ctx);
+    }
+}
+
+/* A request names no camera: it asks every camera of the device for images. */
+static void handle_camera_request(ea_conn_t *c, const uint8_t *data, size_t len)
+{
+    bool single = false;
+    bool stream = false;
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        if (f.number == 1 && f.wire == EA_WIRE_VARINT) {
+            single = f.value != 0;
+        } else if (f.number == 2 && f.wire == EA_WIRE_VARINT) {
+            stream = f.value != 0;
+        }
+    }
+    if (!single && !stream) {
+        return;
+    }
+    int64_t until = now_ms() + EA_CAMERA_REQUEST_MS;
+    if (stream) {
+        c->cam_stream_until = until;
+    } else {
+        c->cam_single_until = until;
+    }
+    pthread_mutex_lock(&s_lock);
+    s->camera_wanted = true;
+    pthread_mutex_unlock(&s_lock);
+    size_t count = entity_count();
+    for (size_t i = 0; i < count; i++) {
+        esphome_api_entity_t *e = s->entities[i];
+        if (e->type == EA_CAMERA && e->cb.on_camera) {
+            e->cb.on_camera(e, stream, e->ctx);
+        }
+    }
+}
+
 static void handle_siren_command(const uint8_t *data, size_t len)
 {
     esphome_api_siren_command_t cmd = { 0 };
@@ -1422,7 +1670,7 @@ static void handle_message(ea_conn_t *c, uint32_t type, const uint8_t *data, siz
         for (size_t i = 0; i < s->entity_count; i++) {
             if (s->entities[i]->type == EA_EVENT) {
                 s->entities[i]->dirty &= ~bit; /* an event fired before this client came is not for it */
-            } else if (s->entities[i]->type != EA_BUTTON) {
+            } else if (s->entities[i]->type != EA_BUTTON && s->entities[i]->type != EA_CAMERA) {
                 s->entities[i]->dirty |= bit;
             }
         }
@@ -1483,6 +1731,15 @@ static void handle_message(ea_conn_t *c, uint32_t type, const uint8_t *data, siz
         break;
     case MSG_SIREN_COMMAND:
         handle_siren_command(data, len);
+        break;
+    case MSG_WATER_HEATER_COMMAND:
+        handle_water_heater_command(data, len);
+        break;
+    case MSG_MEDIA_PLAYER_COMMAND:
+        handle_media_player_command(data, len);
+        break;
+    case MSG_CAMERA_IMAGE_REQUEST:
+        handle_camera_request(c, data, len);
         break;
     default:
         /* Log, time, service and other subscriptions are not implemented. */
@@ -1706,6 +1963,87 @@ static void conn_read(ea_conn_t *c)
 
 /* ---------------------------------------------------------- periodic work */
 
+static bool conn_wants_image(const ea_conn_t *c, int64_t now)
+{
+    return c->fd >= 0 && (now < c->cam_single_until || now < c->cam_stream_until);
+}
+
+/* Picks up a waiting camera image if the client asked for one, and sends some of it. */
+static void conn_service_camera(ea_conn_t *c, int64_t now)
+{
+    if (!c->cam_frame && conn_wants_image(c, now)) {
+        uint32_t bit = 1u << (uint32_t)(c - s->conns);
+        pthread_mutex_lock(&s_lock);
+        for (size_t i = 0; i < c->known; i++) {
+            esphome_api_entity_t *e = s->entities[i];
+            if (e->type == EA_CAMERA && e->frame && (e->dirty & bit)) {
+                e->dirty &= ~bit;
+                e->frame->refs++;
+                c->cam_frame = e->frame;
+                c->cam_offset = 0;
+                c->cam_key = e->key;
+                c->cam_single_until = 0;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&s_lock);
+    }
+    /* The image cannot change while this connection holds a reference, so no lock is needed to read it. */
+    for (int i = 0; i < EA_CAMERA_CHUNKS_PER_PASS && c->cam_frame; i++) {
+        if (conn_tx_free(c) < EA_MSG_MAX + EA_FRAME_OVERHEAD) {
+            conn_flush(c); /* closing the connection also drops cam_frame */
+            if (c->fd < 0 || conn_tx_free(c) < EA_MSG_MAX + EA_FRAME_OVERHEAD) {
+                break;
+            }
+        }
+        const ea_frame_t *frame = c->cam_frame;
+        size_t n = frame->len - c->cam_offset;
+        if (n > EA_CAMERA_CHUNK) {
+            n = EA_CAMERA_CHUNK;
+        }
+        bool done = c->cam_offset + n == frame->len;
+        ea_pb_writer_t w;
+        ea_pb_writer_init(&w, s->scratch, sizeof(s->scratch));
+        ea_pb_put_fixed32(&w, 1, c->cam_key);
+        ea_pb_put_bytes(&w, 2, frame->data + c->cam_offset, n);
+        ea_pb_put_bool(&w, 3, done);
+        if (!conn_send_writer(c, MSG_CAMERA_IMAGE, &w)) {
+            break;
+        }
+        c->cam_offset += n;
+        if (done) {
+            pthread_mutex_lock(&s_lock);
+            frame_unref(c->cam_frame);
+            pthread_mutex_unlock(&s_lock);
+            c->cam_frame = NULL;
+        }
+    }
+}
+
+/* Drops camera images nobody is waiting for. Runs after every connection has had its turn. */
+static void camera_cleanup(int64_t now)
+{
+    uint32_t waiting = 0;
+    for (size_t i = 0; i < CONFIG_ESPHOME_API_MAX_CLIENTS; i++) {
+        if (conn_wants_image(&s->conns[i], now)) {
+            waiting |= 1u << i;
+        }
+    }
+    pthread_mutex_lock(&s_lock);
+    s->camera_wanted = waiting != 0;
+    for (size_t i = 0; i < s->entity_count; i++) {
+        esphome_api_entity_t *e = s->entities[i];
+        if (e->type == EA_CAMERA && e->frame) {
+            e->dirty &= waiting;
+            if (!e->dirty) {
+                frame_unref(e->frame);
+                e->frame = NULL;
+            }
+        }
+    }
+    pthread_mutex_unlock(&s_lock);
+}
+
 static void conn_service(ea_conn_t *c, int64_t now)
 {
     if (c->fd < 0) {
@@ -1733,7 +2071,7 @@ static void conn_service(ea_conn_t *c, int64_t now)
         pthread_mutex_lock(&s_lock);
         for (size_t i = 0; i < c->known; i++) {
             esphome_api_entity_t *e = s->entities[i];
-            if (!(e->dirty & bit)) {
+            if (!(e->dirty & bit) || e->type == EA_CAMERA) {
                 continue;
             }
             if (!e->has_state && (e->type == EA_LIGHT || e->type == EA_COVER || e->type == EA_FAN ||
@@ -1751,6 +2089,7 @@ static void conn_service(ea_conn_t *c, int64_t now)
         pthread_mutex_unlock(&s_lock);
     }
 
+    conn_service_camera(c, now);
     conn_flush(c);
     if (c->fd < 0) {
         return;
@@ -1851,6 +2190,7 @@ static void *server_thread(void *arg)
         for (size_t i = 0; i < CONFIG_ESPHOME_API_MAX_CLIENTS; i++) {
             conn_service(&s->conns[i], now);
         }
+        camera_cleanup(now);
 
         pthread_mutex_lock(&s_lock);
         bool relist = s->relist_at && now >= s->relist_at;
@@ -1959,6 +2299,9 @@ static void entity_free(esphome_api_entity_t *e)
     }
     free(e->fan);
     free(e->update);
+    free(e->water_heater);
+    free(e->formats);
+    free(e->frame);
     free(e->pattern);
     free(e->text);
     if (e->options) {
@@ -2391,6 +2734,72 @@ esphome_api_entity_t *esphome_api_add_update(const esphome_api_update_config_t *
     return entity_register(e);
 }
 
+esphome_api_entity_t *esphome_api_add_water_heater(const esphome_api_water_heater_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_WATER_HEATER, &config->entity, NULL) : NULL;
+    if (!e) {
+        return NULL;
+    }
+    e->water_heater = calloc(1, sizeof(*e->water_heater));
+    if (!e->water_heater) {
+        entity_free(e);
+        return NULL;
+    }
+    e->water_heater->modes = config->modes;
+    e->features = EA_WATER_HEATER_TARGET_TEMPERATURE |
+                  (config->supports_current_temperature ? EA_WATER_HEATER_CURRENT_TEMPERATURE : 0) |
+                  (config->modes ? EA_WATER_HEATER_OPERATION_MODE : 0) |
+                  (config->supports_away ? EA_WATER_HEATER_AWAY : 0) |
+                  (config->supports_on_off ? EA_WATER_HEATER_ON_OFF : 0) |
+                  (config->supports_two_point_target_temperature ? EA_WATER_HEATER_TWO_POINT : 0);
+    e->min_value = config->min_temperature;
+    e->max_value = config->max_temperature;
+    e->step = config->temperature_step;
+    e->cb.on_water_heater = config->on_command;
+    e->ctx = config->ctx;
+    return entity_register(e);
+}
+
+esphome_api_entity_t *esphome_api_add_media_player(const esphome_api_media_player_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_MEDIA_PLAYER, &config->entity, NULL) : NULL;
+    if (!e) {
+        return NULL;
+    }
+    e->formats = calloc(ESPHOME_API_MEDIA_MAX_FORMATS, sizeof(*e->formats));
+    if (!e->formats) {
+        entity_free(e);
+        return NULL;
+    }
+    for (size_t i = 0; i < ESPHOME_API_MEDIA_MAX_FORMATS && config->formats[i].format; i++) {
+        const esphome_api_media_format_t *in = &config->formats[i];
+        if (!*in->format || strlen(in->format) >= sizeof(e->formats[i].format)) {
+            EA_LOGE("media player \"%s\": bad format name", e->name);
+            entity_free(e);
+            return NULL;
+        }
+        strcpy(e->formats[i].format, in->format);
+        e->formats[i].sample_rate = in->sample_rate;
+        e->formats[i].num_channels = in->num_channels;
+        e->formats[i].sample_bytes = in->sample_bytes;
+        e->formats[i].for_announcements = in->for_announcements;
+    }
+    e->features = config->features;
+    e->cb.on_media_player = config->on_command;
+    e->ctx = config->ctx;
+    return entity_register(e);
+}
+
+esphome_api_entity_t *esphome_api_add_camera(const esphome_api_camera_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_CAMERA, &config->entity, NULL) : NULL;
+    if (e) {
+        e->cb.on_camera = config->on_request;
+        e->ctx = config->ctx;
+    }
+    return entity_register(e);
+}
+
 int esphome_api_start(void)
 {
     if (!s || s->listen_fd >= 0) {
@@ -2692,6 +3101,68 @@ void esphome_api_update_publish(esphome_api_entity_t *update, const esphome_api_
     update->has_state = true;
     update->dirty = UINT32_MAX;
     pthread_mutex_unlock(&s_lock);
+}
+
+void esphome_api_water_heater_publish(esphome_api_entity_t *water_heater,
+                                      const esphome_api_water_heater_state_t *state)
+{
+    if (!water_heater || water_heater->type != EA_WATER_HEATER || !state) {
+        return;
+    }
+    pthread_mutex_lock(&s_lock);
+    water_heater->water_heater->state = *state;
+    water_heater->has_state = true;
+    water_heater->dirty = UINT32_MAX;
+    pthread_mutex_unlock(&s_lock);
+}
+
+void esphome_api_media_player_publish(esphome_api_entity_t *media_player,
+                                      const esphome_api_media_player_state_t *state)
+{
+    if (!media_player || media_player->type != EA_MEDIA_PLAYER || !state) {
+        return;
+    }
+    pthread_mutex_lock(&s_lock);
+    media_player->uval = (uint32_t)state->state;
+    media_player->value = state->volume;
+    media_player->on = state->muted;
+    media_player->has_state = true;
+    media_player->dirty = UINT32_MAX;
+    pthread_mutex_unlock(&s_lock);
+}
+
+int esphome_api_camera_publish(esphome_api_entity_t *camera, const void *jpeg, size_t len)
+{
+    if (!camera || camera->type != EA_CAMERA || !jpeg || !len) {
+        return -1;
+    }
+    if (!esphome_api_camera_wanted()) {
+        return 0;
+    }
+    ea_frame_t *frame = malloc(sizeof(*frame) + len);
+    if (!frame) {
+        return -1;
+    }
+    frame->refs = 1;
+    frame->len = len;
+    memcpy(frame->data, jpeg, len);
+    pthread_mutex_lock(&s_lock);
+    frame_unref(camera->frame);
+    camera->frame = frame;
+    camera->dirty = UINT32_MAX;
+    pthread_mutex_unlock(&s_lock);
+    return 0;
+}
+
+bool esphome_api_camera_wanted(void)
+{
+    if (!s) {
+        return false;
+    }
+    pthread_mutex_lock(&s_lock);
+    bool wanted = s->camera_wanted;
+    pthread_mutex_unlock(&s_lock);
+    return wanted;
 }
 
 int esphome_api_client_count(void)

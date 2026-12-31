@@ -70,6 +70,13 @@ void ea_pb_put_varint_always(ea_pb_writer_t *w, uint32_t field, uint64_t value)
     put_raw_varint(w, value);
 }
 
+void ea_pb_put_bytes(ea_pb_writer_t *w, uint32_t field, const void *data, size_t len)
+{
+    put_tag(w, field, EA_WIRE_LEN);
+    put_raw_varint(w, len);
+    put_bytes(w, data, len);
+}
+
 void ea_pb_put_bool(ea_pb_writer_t *w, uint32_t field, bool value)
 {
     ea_pb_put_varint(w, field, value ? 1 : 0);
