@@ -29,6 +29,20 @@ static void on_relay_command(esphome_api_entity_t *sw, bool state, void *ctx)
     /* Drive the hardware here, then report the state it ended up in. */
     esphome_api_switch_publish(sw, state);
     esphome_api_event_fire(s_relay_event, state ? "turned_on" : "turned_off");
+    /* The same on Home Assistant's event bus, for automations to trigger on. */
+    esphome_api_homeassistant_call(&(esphome_api_ha_call_t){
+        .name = "esphome.idf_demo_relay",
+        .is_event = true,
+        .data = (esphome_api_ha_field_t[]){ { "state", state ? "on" : "off" } },
+        .data_count = 1,
+    });
+}
+
+/* Mirrors a Home Assistant entity (sun.sun) in a text sensor of this device. */
+static void on_sun_state(const char *entity_id, const char *attribute, const char *state, void *ctx)
+{
+    ESP_LOGI(TAG, "%s is %s", entity_id, state);
+    esphome_api_text_sensor_publish(ctx, state);
 }
 
 static volatile int s_interval_s = 10;
@@ -302,6 +316,12 @@ static __attribute__((noinline)) bool start_api(void)
         .on_call = on_get_status,
     });
     s_note = note;
+
+    esphome_api_entity_t *sun = esphome_api_add_text_sensor(&(esphome_api_entity_config_t){
+        .name = "Sun in Home Assistant",
+        .icon = "mdi:weather-sunny",
+    });
+    esphome_api_homeassistant_subscribe("sun.sun", NULL, on_sun_state, sun);
 
     if (esphome_api_start() != 0) {
         ESP_LOGE(TAG, "esphome_api_start failed");

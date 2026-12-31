@@ -24,7 +24,7 @@ contains no ESPHome source code and does not depend on the ESPHome framework.
 | Logs (ESP_LOGx output forwarded to log viewers) | Done |
 | Time from Home Assistant (system clock and timezone) | Done |
 | Actions that Home Assistant can call, with arguments and responses | Done |
-| Calling Home Assistant actions and reading its states from the device | Not implemented |
+| Calling Home Assistant actions, firing its events and following its states from the device | Done |
 
 The protocol core is tested on a desktop host against `aioesphomeapi`, the
 client library Home Assistant uses, in both plaintext and encrypted mode. The
@@ -174,6 +174,15 @@ complete project.
   with `esphome_api_action_respond()`; there is no way to answer later, so
   it does not suit work that takes long. A call and its arguments must fit
   the 512-byte receive buffer, and response data must fit in about 950 bytes.
+- `esphome_api_homeassistant_call()` runs a Home Assistant action or fires
+  an event (name starting with `esphome.`). Actions are ignored by Home
+  Assistant until "Allow the device to perform Home Assistant actions" is
+  switched on in the device's options; events are not. The call is not
+  stored: it returns -1 when no client is connected to take it, and the
+  outcome in Home Assistant is not reported back.
+- `esphome_api_homeassistant_subscribe()` follows the state, or one
+  attribute, of a Home Assistant entity. The callback gets the value as text
+  when Home Assistant connects and on every change.
 - Date and time commands are range-checked (month 1..12, day 1..31, hour
   0..23) but not checked against the calendar.
 - Options (client slots, entity limit, stack size, mDNS, encryption support)

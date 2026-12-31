@@ -388,6 +388,63 @@ static void on_check(esphome_api_entity_t *action, const esphome_api_action_call
     }
 }
 
+static char s_ha_states[256];
+
+/* Keeps the last state of each kind for the test to read back. */
+static void on_ha_state(const char *entity_id, const char *attribute, const char *state, void *ctx)
+{
+    size_t used = strlen(s_ha_states);
+    snprintf(s_ha_states + used, sizeof(s_ha_states) - used, "%s%s|%s|%s|%s", used ? ";" : "", (const char *)ctx,
+             entity_id, attribute, state);
+}
+
+/* Runs a Home Assistant action and fires an event, and follows one more state. */
+static void on_call_ha(esphome_api_entity_t *action, const esphome_api_action_call_t *call, void *ctx)
+{
+    (void)call;
+    (void)ctx;
+    static bool subscribed;
+    int action_rc = esphome_api_homeassistant_call(&(esphome_api_ha_call_t){
+        .name = "light.turn_on",
+        .data = (esphome_api_ha_field_t[]){ { "entity_id", "light.kitchen" }, { "brightness", "128" } },
+        .data_count = 2,
+        .templates = (esphome_api_ha_field_t[]){ { "color_temp", "{{ warmth }}" } },
+        .template_count = 1,
+        .variables = (esphome_api_ha_field_t[]){ { "warmth", "300" } },
+        .variable_count = 1,
+    });
+    int event_rc = esphome_api_homeassistant_call(&(esphome_api_ha_call_t){
+        .name = "esphome.host_test",
+        .is_event = true,
+        .data = (esphome_api_ha_field_t[]){ { "reason", "tést" } },
+        .data_count = 1,
+    });
+    static char big[1100];
+    memset(big, 'x', sizeof(big) - 1);
+    int big_rc = esphome_api_homeassistant_call(&(esphome_api_ha_call_t){
+        .name = "notify.notify",
+        .data = (esphome_api_ha_field_t[]){ { "message", big } },
+        .data_count = 1,
+    });
+    if (!subscribed) {
+        subscribed = true;
+        esphome_api_homeassistant_subscribe("sensor.late", NULL, on_ha_state, "late");
+    }
+    char json[160];
+    snprintf(json, sizeof(json), "{\"action\":%d,\"event\":%d,\"big\":%d}", action_rc, event_rc, big_rc);
+    esphome_api_action_respond(action, true, NULL, json);
+}
+
+static void on_get_ha(esphome_api_entity_t *action, const esphome_api_action_call_t *call, void *ctx)
+{
+    (void)call;
+    (void)ctx;
+    char json[320];
+    snprintf(json, sizeof(json), "{\"states\":\"%s\"}", s_ha_states);
+    s_ha_states[0] = '\0';
+    esphome_api_action_respond(action, true, NULL, json);
+}
+
 /* Removes an entity and an action, and replaces a third under the same name. */
 static void on_tidy(esphome_api_entity_t *action, const esphome_api_action_call_t *call, void *ctx)
 {
@@ -699,6 +756,25 @@ int main(int argc, char **argv)
         .on_call = on_tidy,
     });
     if (!echo || !get_clock || !set_level || !s_check || !tidy) {
+        return 1;
+    }
+    esphome_api_add_action(&(esphome_api_action_config_t){
+        .name = "call_ha",
+        .response = ESPHOME_API_RESPONSE_ONLY,
+        .on_call = on_call_ha,
+    });
+    esphome_api_add_action(&(esphome_api_action_config_t){
+        .name = "get_ha",
+        .response = ESPHOME_API_RESPONSE_ONLY,
+        .on_call = on_get_ha,
+    });
+    if (esphome_api_homeassistant_subscribe("sensor.outside", NULL, on_ha_state, "state") != 0 ||
+        esphome_api_homeassistant_subscribe("light.kitchen", "brightness", on_ha_state, "attr") != 0 ||
+        esphome_api_homeassistant_subscribe("", NULL, on_ha_state, NULL) == 0) {
+        return 1;
+    }
+    /* Nobody is there to take a call yet. */
+    if (esphome_api_homeassistant_call(&(esphome_api_ha_call_t){ .name = "light.turn_on" }) == 0) {
         return 1;
     }
     /* An action may share a name with an entity, but not with another action. */

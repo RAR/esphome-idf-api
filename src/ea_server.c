@@ -88,7 +88,12 @@ enum {
     MSG_FAN_COMMAND = 31,
     MSG_LIGHT_COMMAND = 32,
     MSG_SWITCH_COMMAND = 33,
+    MSG_SUBSCRIBE_HA_ACTIONS = 34,
+    MSG_HA_ACTION_REQUEST = 35,
     MSG_GET_TIME_REQUEST = 36,
+    MSG_SUBSCRIBE_HA_STATES = 38,
+    MSG_HA_STATE_SUBSCRIPTION = 39,
+    MSG_HA_STATE = 40,
     MSG_GET_TIME_RESPONSE = 37,
     MSG_LIST_ENTITIES_SERVICES = 41,
     MSG_EXECUTE_SERVICE_REQUEST = 42,
@@ -379,6 +384,9 @@ typedef struct {
     size_t known;      /* entities this client has been told about; states are sent for these only */
     int log_level;     /* most verbose log level this client wants; 0 for none */
     int64_t time_at;   /* when to ask this client for the time; 0 for never */
+    bool ha_actions;   /* takes Home Assistant actions and events */
+    bool ha_states;    /* reports Home Assistant states */
+    size_t ha_state_index; /* state subscriptions this client has been sent */
     int64_t cam_single_until; /* wants one camera image until then; 0 when not */
     int64_t cam_stream_until; /* wants camera images until then */
     ea_frame_t *cam_frame;    /* image being sent, holding a reference */
@@ -399,6 +407,22 @@ typedef struct {
 #endif
 } ea_conn_t;
 
+/* An encoded HomeassistantActionRequest waiting for the server thread. */
+typedef struct ea_ha_call {
+    struct ea_ha_call *next;
+    size_t len;
+    uint8_t data[];
+} ea_ha_call_t;
+
+/* A Home Assistant state the application follows. Never changed or freed once listed. */
+typedef struct ea_ha_sub {
+    struct ea_ha_sub *next; /* guarded by s_lock */
+    char *entity_id;
+    char *attribute;
+    esphome_api_ha_state_cb_t on_state;
+    void *ctx;
+} ea_ha_sub_t;
+
 typedef struct {
     ea_device_t device;
     /* Guarded by s_lock. Entries are only appended and never change once visible. */
@@ -408,6 +432,14 @@ typedef struct {
     int64_t relist_at; /* when to make clients reconnect for a changed entity list; 0 if not pending */
     bool camera_wanted;
     int client_count;
+
+    /* Guarded by s_lock. */
+    ea_ha_call_t *ha_calls;
+    ea_ha_call_t **ha_calls_end;
+    size_t ha_call_count;
+    int ha_action_clients;
+    ea_ha_sub_t *ha_subs;
+    ea_ha_sub_t **ha_subs_end;
 
     bool sync_clock;
     esphome_api_clock_cb_t on_clock;
@@ -616,6 +648,12 @@ static void conn_close(ea_conn_t *c)
     if (c->log_level) {
         c->log_level = 0;
         log_level_update();
+    }
+    if (c->ha_actions) {
+        c->ha_actions = false;
+        pthread_mutex_lock(&s_lock);
+        s->ha_action_clients--;
+        pthread_mutex_unlock(&s_lock);
     }
     if (c->cam_frame) {
         pthread_mutex_lock(&s_lock);
@@ -2003,6 +2041,95 @@ static void handle_execute_service(ea_conn_t *c, const uint8_t *data, size_t len
     free(arena.base);
 }
 
+/* --------------------------------------------------------- Home Assistant */
+
+static ea_ha_sub_t *ha_sub_first(void)
+{
+    pthread_mutex_lock(&s_lock);
+    ea_ha_sub_t *sub = s->ha_subs;
+    pthread_mutex_unlock(&s_lock);
+    return sub;
+}
+
+static ea_ha_sub_t *ha_sub_next(const ea_ha_sub_t *sub)
+{
+    pthread_mutex_lock(&s_lock);
+    ea_ha_sub_t *next = sub->next;
+    pthread_mutex_unlock(&s_lock);
+    return next;
+}
+
+static void handle_ha_state(const uint8_t *data, size_t len)
+{
+    /* Three strings out of a message of at most EA_RX_BUF bytes fit the scratch buffer. */
+    char *text = (char *)s->scratch;
+    const char *part[3] = { "", "", "" }; /* entity id, state, attribute */
+    size_t used = 0;
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        if (f.number >= 1 && f.number <= 3 && f.wire == EA_WIRE_LEN && used + f.len + 1 <= sizeof(s->scratch)) {
+            memcpy(text + used, f.data, f.len);
+            text[used + f.len] = '\0';
+            part[f.number - 1] = text + used;
+            used += f.len + 1;
+        }
+    }
+    for (ea_ha_sub_t *sub = ha_sub_first(); sub; sub = ha_sub_next(sub)) {
+        if (strcmp(sub->entity_id, part[0]) == 0 && strcmp(sub->attribute, part[2]) == 0) {
+            sub->on_state(part[0], part[2], part[1], sub->ctx);
+        }
+    }
+}
+
+/* Tells a client about the state subscriptions it has not heard of yet. */
+static void conn_service_ha_states(ea_conn_t *c)
+{
+    size_t index = 0;
+    for (ea_ha_sub_t *sub = ha_sub_first(); sub; sub = ha_sub_next(sub), index++) {
+        if (index < c->ha_state_index) {
+            continue;
+        }
+        ea_pb_writer_t w;
+        ea_pb_writer_init(&w, s->scratch, sizeof(s->scratch));
+        ea_pb_put_string(&w, 1, sub->entity_id);
+        ea_pb_put_string(&w, 2, sub->attribute);
+        if (!conn_send_writer(c, MSG_HA_STATE_SUBSCRIPTION, &w)) {
+            return; /* transmit buffer full; the rest on the next pass */
+        }
+        c->ha_state_index = index + 1;
+    }
+}
+
+/* Sends the queued actions and events to the clients that take them. */
+static void ha_calls_drain(void)
+{
+    pthread_mutex_lock(&s_lock);
+    ea_ha_call_t *call = s->ha_calls;
+    s->ha_calls = NULL;
+    s->ha_calls_end = &s->ha_calls;
+    s->ha_call_count = 0;
+    pthread_mutex_unlock(&s_lock);
+    while (call) {
+        for (size_t i = 0; i < CONFIG_ESPHOME_API_MAX_CLIENTS; i++) {
+            ea_conn_t *c = &s->conns[i];
+            if (c->fd < 0 || !c->ha_actions || c->closing) {
+                continue;
+            }
+            if (conn_tx_free(c) < call->len + EA_FRAME_OVERHEAD) {
+                conn_flush(c);
+            }
+            if (c->fd >= 0 && !conn_send(c, MSG_HA_ACTION_REQUEST, call->data, call->len)) {
+                EA_LOGW("client is behind, Home Assistant action dropped");
+            }
+        }
+        ea_ha_call_t *next = call->next;
+        free(call);
+        call = next;
+    }
+}
+
 /* ------------------------------------------------------------------- time */
 
 static void handle_time_response(const uint8_t *data, size_t len)
@@ -2172,9 +2299,23 @@ static void handle_message(ea_conn_t *c, uint32_t type, const uint8_t *data, siz
     case MSG_GET_TIME_RESPONSE:
         handle_time_response(data, len);
         break;
-    default:
-        /* Home Assistant state and service subscriptions and the rest are not implemented. */
+    case MSG_SUBSCRIBE_HA_ACTIONS:
+        if (!c->ha_actions) {
+            c->ha_actions = true;
+            pthread_mutex_lock(&s_lock);
+            s->ha_action_clients++;
+            pthread_mutex_unlock(&s_lock);
+        }
         break;
+    case MSG_SUBSCRIBE_HA_STATES:
+        c->ha_states = true;
+        c->ha_state_index = 0;
+        break;
+    case MSG_HA_STATE:
+        handle_ha_state(data, len);
+        break;
+    default:
+        break; /* nothing else is implemented */
     }
 }
 
@@ -2579,6 +2720,9 @@ static void conn_service(ea_conn_t *c, int64_t now)
         c->time_at = EA_TIME_SYNC_MS ? now + EA_TIME_SYNC_MS : 0;
     }
 
+    if (c->ha_states && !c->closing) {
+        conn_service_ha_states(c);
+    }
     conn_service_camera(c, now);
     conn_flush(c);
     if (c->fd < 0) {
@@ -2700,6 +2844,7 @@ static void *server_thread(void *arg)
         }
         int64_t now = now_ms();
         log_drain();
+        ha_calls_drain();
         for (size_t i = 0; i < CONFIG_ESPHOME_API_MAX_CLIENTS; i++) {
             conn_service(&s->conns[i], now);
         }
@@ -2784,6 +2929,8 @@ int esphome_api_init(const esphome_api_config_t *config)
         !d->project_version || !d->suggested_area || !d->esphome_version) {
         return -1; /* out of memory this early is fatal for the caller anyway */
     }
+    st->ha_calls_end = &st->ha_calls;
+    st->ha_subs_end = &st->ha_subs;
     st->sync_clock = config->sync_clock;
     st->on_clock = config->on_clock;
     st->clock_ctx = config->clock_ctx;
@@ -2917,6 +3064,98 @@ static bool copy_strings(char **dst, const char *const *src, size_t max, size_t 
         }
     }
     return true;
+}
+
+#define EA_HA_CALLS_MAX 8 /* actions and events waiting for the server thread */
+
+static void put_ha_fields(ea_pb_writer_t *w, uint32_t field, const esphome_api_ha_field_t *list, size_t count,
+                          uint8_t *tmp)
+{
+    for (size_t i = 0; list && i < count; i++) {
+        ea_pb_writer_t sub;
+        ea_pb_writer_init(&sub, tmp, EA_MSG_MAX);
+        ea_pb_put_string(&sub, 1, list[i].key ? list[i].key : "");
+        ea_pb_put_string(&sub, 2, list[i].value ? list[i].value : "");
+        if (sub.overflow) {
+            w->overflow = true;
+            return;
+        }
+        ea_pb_put_bytes(w, field, sub.buf, sub.len);
+    }
+}
+
+int esphome_api_homeassistant_call(const esphome_api_ha_call_t *call)
+{
+    if (!s || !call || !call->name || !*call->name) {
+        return -1;
+    }
+    pthread_mutex_lock(&s_lock);
+    bool wanted = s->ha_action_clients > 0 && s->ha_call_count < EA_HA_CALLS_MAX;
+    pthread_mutex_unlock(&s_lock);
+    if (!wanted) {
+        return -1;
+    }
+    ea_ha_call_t *node = malloc(sizeof(*node) + EA_MSG_MAX);
+    uint8_t *tmp = malloc(EA_MSG_MAX);
+    if (!node || !tmp) {
+        free(node);
+        free(tmp);
+        return -1;
+    }
+    ea_pb_writer_t w;
+    ea_pb_writer_init(&w, node->data, EA_MSG_MAX);
+    ea_pb_put_string(&w, 1, call->name);
+    put_ha_fields(&w, 2, call->data, call->data_count, tmp);
+    put_ha_fields(&w, 3, call->templates, call->template_count, tmp);
+    put_ha_fields(&w, 4, call->variables, call->variable_count, tmp);
+    ea_pb_put_bool(&w, 5, call->is_event);
+    free(tmp);
+    if (w.overflow) {
+        EA_LOGE("Home Assistant call \"%s\" does not fit in %d bytes", call->name, EA_MSG_MAX);
+        free(node);
+        return -1;
+    }
+    node->next = NULL;
+    node->len = w.len;
+    ea_ha_call_t *fit = realloc(node, sizeof(*node) + w.len);
+    if (fit) {
+        node = fit;
+    }
+    pthread_mutex_lock(&s_lock);
+    *s->ha_calls_end = node;
+    s->ha_calls_end = &node->next;
+    s->ha_call_count++;
+    pthread_mutex_unlock(&s_lock);
+    return 0;
+}
+
+int esphome_api_homeassistant_subscribe(const char *entity_id, const char *attribute, esphome_api_ha_state_cb_t on_state,
+                                        void *ctx)
+{
+    if (!s || !entity_id || !*entity_id || !on_state || strlen(entity_id) > 255 ||
+        (attribute && strlen(attribute) > 127)) {
+        return -1;
+    }
+    ea_ha_sub_t *sub = calloc(1, sizeof(*sub));
+    if (sub) {
+        sub->entity_id = strdup(entity_id);
+        sub->attribute = dup_or_empty(attribute);
+    }
+    if (!sub || !sub->entity_id || !sub->attribute) {
+        if (sub) {
+            free(sub->entity_id);
+            free(sub->attribute);
+        }
+        free(sub);
+        return -1;
+    }
+    sub->on_state = on_state;
+    sub->ctx = ctx;
+    pthread_mutex_lock(&s_lock);
+    *s->ha_subs_end = sub;
+    s->ha_subs_end = &sub->next;
+    pthread_mutex_unlock(&s_lock);
+    return 0;
 }
 
 void esphome_api_remove(esphome_api_entity_t *entity)

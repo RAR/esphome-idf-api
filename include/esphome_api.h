@@ -1055,6 +1055,55 @@ void esphome_api_log(esphome_api_log_level_t level, const char *format, ...) __a
 void esphome_api_action_respond(esphome_api_entity_t *action, bool success, const char *error_message,
                                 const char *json);
 
+typedef struct {
+    const char *key;
+    const char *value;
+} esphome_api_ha_field_t;
+
+/** A Home Assistant action for the device to run, or an event for it to fire. */
+typedef struct {
+    /** An action such as "light.turn_on", or an event name, which must start with "esphome.". */
+    const char *name;
+    bool is_event;
+    const esphome_api_ha_field_t *data; /**< Action data, or the event's data. */
+    size_t data_count;
+    const esphome_api_ha_field_t *templates; /**< Action data whose values Home Assistant renders as templates. */
+    size_t template_count;
+    const esphome_api_ha_field_t *variables; /**< Variables for those templates. */
+    size_t variable_count;
+} esphome_api_ha_call_t;
+
+/**
+ * Asks Home Assistant to run an action or fire an event. Safe from any
+ * thread; everything is copied. Returns 0 when the request is on its way to
+ * at least one client, and -1 when none is connected that takes such
+ * requests, when too many are waiting, or when it does not fit a message
+ * (about 1 kB). Whether Home Assistant ran it is not reported.
+ *
+ * Home Assistant ignores actions from a device until "Allow the device to
+ * perform Home Assistant actions" is switched on in the device's options
+ * under Settings > Devices & services > ESPHome. Events need no permission.
+ */
+int esphome_api_homeassistant_call(const esphome_api_ha_call_t *call);
+
+/**
+ * Called on the server thread with the state of a Home Assistant entity, or
+ * of one of its attributes: once when a client connects and then on every
+ * change. The strings are valid only during the call. attribute is "" for
+ * the state itself.
+ */
+typedef void (*esphome_api_ha_state_cb_t)(const char *entity_id, const char *attribute, const char *state,
+                                          void *ctx);
+
+/**
+ * Follows a Home Assistant entity such as "sensor.outside_temperature".
+ * attribute may be NULL for the entity's state. May be called at any time;
+ * connected clients are told without a reconnect. Subscriptions cannot be
+ * cancelled. Returns 0 or -1.
+ */
+int esphome_api_homeassistant_subscribe(const char *entity_id, const char *attribute, esphome_api_ha_state_cb_t on_state,
+                                        void *ctx);
+
 /** Number of clients that have completed the hello handshake. */
 int esphome_api_client_count(void);
 

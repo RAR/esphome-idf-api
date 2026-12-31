@@ -107,7 +107,7 @@ async def run(psk):
 
     entities, services = await client.list_entities_services()
     actions = {a.name: a for a in services}
-    assert sorted(actions) == ["check", "echo_args", "get_clock", "set_level", "tidy"], actions
+    assert sorted(actions) == ["call_ha", "check", "echo_args", "get_clock", "get_ha", "set_level", "tidy"], actions
     by_name = {e.name: e for e in entities}
     assert sorted(by_name) == INITIAL, by_name
 
@@ -505,6 +505,40 @@ async def run(psk):
     assert clock["timezone"] == "CET-1CEST,M3.5.0,M10.5.0/3", clock
     print("time ok:", clock["timezone"])
 
+    # The device runs a Home Assistant action and fires an event, but only
+    # once a client has said that it takes them.
+    reply = await client.execute_service(actions["call_ha"], {}, return_response=True)
+    assert json.loads(reply.response_data) == {"action": -1, "event": -1, "big": -1}, reply.response_data
+    calls = []
+    client.subscribe_service_calls(calls.append)
+    await asyncio.sleep(0.2)
+    reply = await client.execute_service(actions["call_ha"], {}, return_response=True)
+    assert json.loads(reply.response_data) == {"action": 0, "event": 0, "big": -1}, reply.response_data
+    await wait_for(lambda: len(calls) == 2, "home assistant calls")
+    assert calls[0].service == "light.turn_on" and not calls[0].is_event, calls[0]
+    assert calls[0].data == {"entity_id": "light.kitchen", "brightness": "128"}, calls[0]
+    assert calls[0].data_template == {"color_temp": "{{ warmth }}"} and calls[0].variables == {"warmth": "300"}
+    assert calls[1].service == "esphome.host_test" and calls[1].is_event and calls[1].data == {"reason": "tést"}
+    await asyncio.sleep(0.2)
+    assert len(calls) == 2, calls
+    print("home assistant calls ok")
+
+    # The device follows Home Assistant states: two from the start, and one
+    # it asked for just now, which arrives without a reconnect.
+    wanted = []
+    client.subscribe_home_assistant_states(lambda entity, attr: wanted.append((entity, attr or None)))
+    await wait_for(lambda: len(wanted) == 3, "state subscriptions")
+    assert wanted == [("sensor.outside", None), ("light.kitchen", "brightness"), ("sensor.late", None)], wanted
+    client.send_home_assistant_state("sensor.outside", None, "-3.5")
+    client.send_home_assistant_state("light.kitchen", "brightness", "200")
+    client.send_home_assistant_state("light.kitchen", None, "on")  # not asked for
+    client.send_home_assistant_state("sensor.late", None, "")
+    reply = await client.execute_service(actions["get_ha"], {}, return_response=True)
+    assert json.loads(reply.response_data) == {
+        "states": "state|sensor.outside||-3.5;attr|light.kitchen|brightness|200;late|sensor.late||"
+    }, reply.response_data
+    print("home assistant states ok")
+
     # A second client gets its own full set of states.
     second = APIClient("127.0.0.1", PORT, None, noise_psk=psk)
     await second.connect(login=True)
@@ -560,7 +594,7 @@ async def run(psk):
     by_name = {e.name: e for e in entities}
     assert sorted(by_name) == sorted(INITIAL + ["Late Sensor"]), by_name
     assert by_name["Late Sensor"].unit_of_measurement == "V", by_name["Late Sensor"]
-    assert sorted(a.name for a in services) == ["echo_args", "get_clock", "set_level", "tidy"], services
+    assert sorted(a.name for a in services) == ["call_ha", "echo_args", "get_clock", "get_ha", "set_level", "tidy"]
     last_states = {}
     last.subscribe_states(lambda st: last_states.__setitem__(st.key, st))
     await wait_for(lambda: len(last_states) == 26, "states after removing entities")
