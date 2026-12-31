@@ -204,6 +204,11 @@ in plaintext and once encrypted. It needs OpenSSL 3 for the host crypto
 backend (found through Homebrew on macOS). The encryption key in the test is a
 fixed dummy; do not use it on a device.
 
+`python3 fuzz.py [seconds] [seed]` sends malformed and random messages to the
+same sanitizer build (plaintext only) and passes when the server is still
+answering at the end. Both run on every push (`.github/workflows/test.yml`),
+together with ESP-IDF builds of the example.
+
 ## Layout
 
 | Path | Contents |

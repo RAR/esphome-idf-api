@@ -2522,6 +2522,9 @@ static void conn_process_rx(ea_conn_t *c)
 
 static void conn_read(ea_conn_t *c)
 {
+    if (c->closing) {
+        c->rx_len = 0; /* nothing more is handled; make room so that a full buffer does not read as end of stream */
+    }
     ssize_t n = recv(c->fd, c->rx + c->rx_len, EA_RX_BUF - c->rx_len, 0);
     if (n > 0) {
         c->rx_len += (size_t)n;
@@ -2881,6 +2884,21 @@ static void *server_thread(void *arg)
 
 /* -------------------------------------------------------------- public API */
 
+static void state_free(ea_state_t *st)
+{
+    ea_device_t *d = &st->device;
+    free(d->name);
+    free(d->friendly_name);
+    free(d->mac_address);
+    free(d->manufacturer);
+    free(d->model);
+    free(d->project_name);
+    free(d->project_version);
+    free(d->suggested_area);
+    free(d->esphome_version);
+    free(st);
+}
+
 int esphome_api_init(const esphome_api_config_t *config)
 {
     if (s || !config || !config->name || !*config->name) {
@@ -2909,25 +2927,26 @@ int esphome_api_init(const esphome_api_config_t *config)
         uint8_t key[33];
         if (ea_base64_decode(config->encryption_key, key, sizeof(key)) != 32) {
             EA_LOGE("encryption_key must be 32 bytes in base64");
-            free(st);
+            state_free(st);
             return -1;
         }
         if (ea_crypto_init() != 0) {
             EA_LOGE("crypto initialisation failed");
-            free(st);
+            state_free(st);
             return -1;
         }
         memcpy(d->psk, key, 32);
         d->encrypted = true;
 #else
         EA_LOGE("encryption_key is set but ESPHOME_API_NOISE is disabled");
-        free(st);
+        state_free(st);
         return -1;
 #endif
     }
     if (!d->name || !d->friendly_name || !d->mac_address || !d->manufacturer || !d->model || !d->project_name ||
         !d->project_version || !d->suggested_area || !d->esphome_version) {
-        return -1; /* out of memory this early is fatal for the caller anyway */
+        state_free(st);
+        return -1;
     }
     st->ha_calls_end = &st->ha_calls;
     st->ha_subs_end = &st->ha_subs;
@@ -3017,13 +3036,27 @@ static esphome_api_entity_t *entity_register(esphome_api_entity_t *e)
     if (!e) {
         return NULL;
     }
-    const char *clash = NULL;
+    /* An entity whose description does not fit a message could never be listed. */
+    uint8_t *buf = malloc(EA_MSG_MAX);
+    bool fits = false;
+    if (buf) {
+        ea_pb_writer_t w;
+        uint32_t type = 0;
+        ea_pb_writer_init(&w, buf, EA_MSG_MAX);
+        encode_list_entity(&w, e, &type);
+        fits = !w.overflow;
+        free(buf);
+    }
+    if (!fits) {
+        EA_LOGE("entity \"%s\": names and options take more than %d bytes together", e->name, EA_MSG_MAX);
+        entity_free(e);
+        return NULL;
+    }
+    bool clash = false;
     bool full = false;
     pthread_mutex_lock(&s_lock);
     for (size_t i = 0; i < s->entity_count && !clash; i++) {
-        if (s->entities[i]->type == e->type && s->entities[i]->key == e->key && !s->entities[i]->removed) {
-            clash = s->entities[i]->name;
-        }
+        clash = s->entities[i]->type == e->type && s->entities[i]->key == e->key && !s->entities[i]->removed;
     }
     if (!clash) {
         full = s->entity_count >= CONFIG_ESPHOME_API_MAX_ENTITIES;
@@ -3036,7 +3069,7 @@ static esphome_api_entity_t *entity_register(esphome_api_entity_t *e)
     }
     pthread_mutex_unlock(&s_lock);
     if (clash) {
-        EA_LOGE("entity \"%s\" clashes with \"%s\"", e->name, clash);
+        EA_LOGE("entity \"%s\" clashes with one of the same type and name", e->name);
     } else if (full) {
         EA_LOGE("entity table full (%d), raise ESPHOME_API_MAX_ENTITIES", CONFIG_ESPHOME_API_MAX_ENTITIES);
     } else {
@@ -3640,19 +3673,23 @@ int esphome_api_start(void)
     pthread_attr_setstacksize(&attr, CONFIG_ESPHOME_API_TASK_STACK_SIZE);
 #endif
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    /* Set before the thread exists: from here on, removed entities are freed by that thread only. */
+    pthread_mutex_lock(&s_lock);
+    s->started = true;
+    size_t count = s->entity_count;
+    pthread_mutex_unlock(&s_lock);
     pthread_t thread;
     int err = pthread_create(&thread, &attr, server_thread, NULL);
     pthread_attr_destroy(&attr);
     if (err) {
         EA_LOGE("cannot start server thread: %d", err);
+        pthread_mutex_lock(&s_lock);
+        s->started = false;
+        pthread_mutex_unlock(&s_lock);
         close(fd);
         s->listen_fd = -1;
         return -1;
     }
-    pthread_mutex_lock(&s_lock);
-    s->started = true;
-    size_t count = s->entity_count;
-    pthread_mutex_unlock(&s_lock);
 
     /* Logs are optional: without the buffers nothing is captured. */
     uint8_t *log_in = malloc(EA_LOG_BUF);

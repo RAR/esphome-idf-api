@@ -1,0 +1,36 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  host:
+    name: Host tests (sanitizers)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      # The tests follow this client library's API; newer versions may need changes.
+      - run: pip install aioesphomeapi==46.35.1
+      - run: make -C host_test
+      - run: python host_test/test_client.py
+      - run: python host_test/fuzz.py 60
+
+  esp-idf:
+    name: ESP-IDF build (${{ matrix.idf }}, ${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        idf: [v5.5]
+        target: [esp32s3, esp32c3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: ${{ matrix.idf }}
+          target: ${{ matrix.target }}
+          path: examples/basic

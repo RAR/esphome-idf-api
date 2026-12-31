@@ -80,7 +80,9 @@ static int log_hook(const char *format, va_list args)
         ea_log_capture(EA_LOG_LEVEL_DETECT, format, copy);
         va_end(copy);
     }
-    return s_previous_vprintf(format, args);
+    /* Another task may log before esp_log_set_vprintf() has returned the previous function. */
+    vprintf_like_t previous = s_previous_vprintf;
+    return previous ? previous(format, args) : vprintf(format, args);
 }
 #endif
 

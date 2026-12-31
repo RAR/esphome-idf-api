@@ -1,4 +1,5 @@
 /* Host build of the server with a few demo entities, for testing without hardware. */
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -336,30 +337,41 @@ static void on_clock(uint32_t epoch_seconds, const char *timezone, void *ctx)
     snprintf(s_clock_timezone, sizeof(s_clock_timezone), "%s", timezone);
 }
 
+/* Appends to a buffer of the given size, and stops quietly when it is full. */
+static void append(char *out, size_t size, const char *format, ...) __attribute__((format(printf, 3, 4)));
+static void append(char *out, size_t size, const char *format, ...)
+{
+    size_t used = strlen(out);
+    va_list args;
+    va_start(args, format);
+    vsnprintf(out + used, size - used, format, args);
+    va_end(args);
+}
+
 /* Answers with its arguments, so the test can see how each type arrived. */
 static void on_echo(esphome_api_entity_t *action, const esphome_api_action_call_t *call, void *ctx)
 {
     (void)ctx;
     const esphome_api_action_value_t *a = call->args;
-    char json[512];
-    int n = snprintf(json, sizeof(json), "{\"n\":%d,\"wants\":%d,\"b\":%d,\"i\":%d,\"f\":%g,\"s\":\"%s\",\"bools\":[",
-                     (int)call->arg_count, call->wants_response, a[0].b, (int)a[1].i, (double)a[2].f, a[3].s);
+    char json[512] = "";
+    append(json, sizeof(json), "{\"n\":%d,\"wants\":%d,\"b\":%d,\"i\":%d,\"f\":%g,\"s\":\"%s\",\"bools\":[",
+           (int)call->arg_count, call->wants_response, a[0].b, (int)a[1].i, (double)a[2].f, a[3].s);
     for (size_t i = 0; i < a[4].count; i++) {
-        n += snprintf(json + n, sizeof(json) - (size_t)n, "%s%d", i ? "," : "", a[4].bools[i]);
+        append(json, sizeof(json), "%s%d", i ? "," : "", a[4].bools[i]);
     }
-    n += snprintf(json + n, sizeof(json) - (size_t)n, "],\"ints\":[");
+    append(json, sizeof(json), "],\"ints\":[");
     for (size_t i = 0; i < a[5].count; i++) {
-        n += snprintf(json + n, sizeof(json) - (size_t)n, "%s%d", i ? "," : "", (int)a[5].ints[i]);
+        append(json, sizeof(json), "%s%d", i ? "," : "", (int)a[5].ints[i]);
     }
-    n += snprintf(json + n, sizeof(json) - (size_t)n, "],\"floats\":[");
+    append(json, sizeof(json), "],\"floats\":[");
     for (size_t i = 0; i < a[6].count; i++) {
-        n += snprintf(json + n, sizeof(json) - (size_t)n, "%s%g", i ? "," : "", (double)a[6].floats[i]);
+        append(json, sizeof(json), "%s%g", i ? "," : "", (double)a[6].floats[i]);
     }
-    n += snprintf(json + n, sizeof(json) - (size_t)n, "],\"strings\":[");
+    append(json, sizeof(json), "],\"strings\":[");
     for (size_t i = 0; i < a[7].count; i++) {
-        n += snprintf(json + n, sizeof(json) - (size_t)n, "%s\"%s\"", i ? "," : "", a[7].strings[i]);
+        append(json, sizeof(json), "%s\"%s\"", i ? "," : "", a[7].strings[i]);
     }
-    snprintf(json + n, sizeof(json) - (size_t)n, "]}");
+    append(json, sizeof(json), "]}");
     esphome_api_action_respond(action, true, NULL, json);
 }
 
@@ -454,6 +466,8 @@ static void on_tidy(esphome_api_entity_t *action, const esphome_api_action_call_
     esphome_api_remove(s_late_text);
     esphome_api_remove(s_check);
     esphome_api_remove(s_late_sensor);
+    s_late_text = NULL; /* the pointers are dead now, and the action may run again */
+    s_check = NULL;
     s_late_sensor = esphome_api_add_sensor(&(esphome_api_sensor_config_t){
         .entity = { .name = "Late Sensor" },
         .unit_of_measurement = "V",
@@ -779,6 +793,16 @@ int main(int argc, char **argv)
     }
     /* An action may share a name with an entity, but not with another action. */
     if (esphome_api_add_action(&(esphome_api_action_config_t){ .name = "Tidy" })) {
+        return 1;
+    }
+    /* So must one whose options would not fit the message that lists it. */
+    static char wide[16][71];
+    esphome_api_select_config_t oversized = { .entity = { .name = "Oversized" } };
+    for (int i = 0; i < 16; i++) {
+        memset(wide[i], 'a' + i, 70);
+        oversized.options[i] = wide[i];
+    }
+    if (esphome_api_add_select(&oversized)) {
         return 1;
     }
     /* A second entity with the same name and type must be refused. */
