@@ -514,6 +514,147 @@ typedef struct {
     const char *event_types[ESPHOME_API_EVENT_MAX_TYPES];
 } esphome_api_event_config_t;
 
+/** Values match ESPHome's AlarmControlPanelState. */
+typedef enum {
+    ESPHOME_API_ALARM_STATE_DISARMED = 0,
+    ESPHOME_API_ALARM_STATE_ARMED_HOME = 1,
+    ESPHOME_API_ALARM_STATE_ARMED_AWAY = 2,
+    ESPHOME_API_ALARM_STATE_ARMED_NIGHT = 3,
+    ESPHOME_API_ALARM_STATE_ARMED_VACATION = 4,
+    ESPHOME_API_ALARM_STATE_ARMED_CUSTOM_BYPASS = 5,
+    ESPHOME_API_ALARM_STATE_PENDING = 6,
+    ESPHOME_API_ALARM_STATE_ARMING = 7,
+    ESPHOME_API_ALARM_STATE_DISARMING = 8,
+    ESPHOME_API_ALARM_STATE_TRIGGERED = 9,
+} esphome_api_alarm_state_t;
+
+typedef enum {
+    ESPHOME_API_ALARM_DISARM = 0,
+    ESPHOME_API_ALARM_ARM_AWAY = 1,
+    ESPHOME_API_ALARM_ARM_HOME = 2,
+    ESPHOME_API_ALARM_ARM_NIGHT = 3,
+    ESPHOME_API_ALARM_ARM_VACATION = 4,
+    ESPHOME_API_ALARM_ARM_CUSTOM_BYPASS = 5,
+    ESPHOME_API_ALARM_TRIGGER = 6,
+} esphome_api_alarm_command_t;
+
+/** What an alarm control panel can do besides disarming; combine with |. */
+typedef enum {
+    ESPHOME_API_ALARM_FEATURE_ARM_HOME = 1 << 0,
+    ESPHOME_API_ALARM_FEATURE_ARM_AWAY = 1 << 1,
+    ESPHOME_API_ALARM_FEATURE_ARM_NIGHT = 1 << 2,
+    ESPHOME_API_ALARM_FEATURE_TRIGGER = 1 << 3,
+    ESPHOME_API_ALARM_FEATURE_ARM_CUSTOM_BYPASS = 1 << 4,
+    ESPHOME_API_ALARM_FEATURE_ARM_VACATION = 1 << 5,
+} esphome_api_alarm_feature_t;
+
+/**
+ * Runs on the server thread. code is NULL unless the client sent one; checking
+ * it is up to the application. Commands the panel does not list in features
+ * are dropped. Report the result with esphome_api_alarm_publish().
+ */
+typedef void (*esphome_api_alarm_cb_t)(esphome_api_entity_t *alarm, esphome_api_alarm_command_t command,
+                                       const char *code, void *ctx);
+
+typedef struct {
+    esphome_api_entity_config_t entity; /**< device_class is not used for alarm panels. */
+    uint32_t features;                  /**< Mask of esphome_api_alarm_feature_t. */
+    bool requires_code;                 /**< Home Assistant asks for a code to disarm. */
+    bool requires_code_to_arm;
+    esphome_api_alarm_cb_t on_command;
+    void *ctx;
+} esphome_api_alarm_config_t;
+
+/** Runs on the server thread. Report the accepted value with esphome_api_date_publish(). */
+typedef void (*esphome_api_date_cb_t)(esphome_api_entity_t *date, uint16_t year, uint8_t month, uint8_t day,
+                                      void *ctx);
+/** Runs on the server thread. Report the accepted value with esphome_api_time_publish(). */
+typedef void (*esphome_api_time_cb_t)(esphome_api_entity_t *time, uint8_t hour, uint8_t minute, uint8_t second,
+                                      void *ctx);
+/** Runs on the server thread. Report the accepted value with esphome_api_datetime_publish(). */
+typedef void (*esphome_api_datetime_cb_t)(esphome_api_entity_t *datetime, uint32_t epoch_seconds, void *ctx);
+
+/** A date the user can set, with no time zone attached. Out-of-range commands are dropped. */
+typedef struct {
+    esphome_api_entity_config_t entity; /**< device_class is not used. */
+    esphome_api_date_cb_t on_command;
+    void *ctx;
+} esphome_api_date_config_t;
+
+/** A time of day the user can set. */
+typedef struct {
+    esphome_api_entity_config_t entity; /**< device_class is not used. */
+    esphome_api_time_cb_t on_command;
+    void *ctx;
+} esphome_api_time_config_t;
+
+/** A point in time the user can set, in seconds since 1970 UTC. */
+typedef struct {
+    esphome_api_entity_config_t entity; /**< device_class is not used. */
+    esphome_api_datetime_cb_t on_command;
+    void *ctx;
+} esphome_api_datetime_config_t;
+
+#define ESPHOME_API_SIREN_MAX_TONES 16
+#define ESPHOME_API_SIREN_TONE_LEN 32
+
+/** Only the parts whose has_ flag is set were requested. */
+typedef struct {
+    bool has_on, on;
+    bool has_tone;
+    char tone[ESPHOME_API_SIREN_TONE_LEN];
+    bool has_duration;
+    uint32_t duration_s;
+    bool has_volume;
+    float volume; /**< 0..1 */
+} esphome_api_siren_command_t;
+
+/** Runs on the server thread. Report the result with esphome_api_siren_publish(). */
+typedef void (*esphome_api_siren_cb_t)(esphome_api_entity_t *siren, const esphome_api_siren_command_t *command,
+                                       void *ctx);
+
+typedef struct {
+    esphome_api_entity_config_t entity; /**< device_class is not used for sirens. */
+    /** Tone names, under 32 bytes each; unused slots stay NULL. */
+    const char *tones[ESPHOME_API_SIREN_MAX_TONES];
+    bool supports_duration;
+    bool supports_volume;
+    esphome_api_siren_cb_t on_command;
+    void *ctx;
+} esphome_api_siren_config_t;
+
+typedef enum {
+    ESPHOME_API_UPDATE_INSTALL = 1,
+    ESPHOME_API_UPDATE_CHECK = 2,
+} esphome_api_update_command_t;
+
+/**
+ * Strings are copied when published and cut to 31 bytes (versions), 63
+ * (title), 255 (summary) and 127 (URL). NULL means empty. Home Assistant
+ * offers the update when latest_version differs from current_version.
+ */
+typedef struct {
+    const char *current_version;
+    const char *latest_version;
+    const char *title;
+    const char *release_summary;
+    const char *release_url;
+    bool in_progress;
+    bool has_progress;
+    float progress; /**< 0..100, used when has_progress is set */
+} esphome_api_update_state_t;
+
+/** Runs on the server thread. Report progress and the outcome with esphome_api_update_publish(). */
+typedef void (*esphome_api_update_cb_t)(esphome_api_entity_t *update, esphome_api_update_command_t command,
+                                        void *ctx);
+
+/** A firmware (or other) update Home Assistant can show and start. */
+typedef struct {
+    esphome_api_entity_config_t entity; /**< device_class is usually "firmware". */
+    esphome_api_update_cb_t on_command;
+    void *ctx;
+} esphome_api_update_config_t;
+
 /** Sets the device identity. Call once, before anything else. Returns 0 or -1. */
 int esphome_api_init(const esphome_api_config_t *config);
 
@@ -542,6 +683,12 @@ esphome_api_entity_t *esphome_api_add_lock(const esphome_api_lock_config_t *conf
 esphome_api_entity_t *esphome_api_add_valve(const esphome_api_valve_config_t *config);
 esphome_api_entity_t *esphome_api_add_text(const esphome_api_text_config_t *config);
 esphome_api_entity_t *esphome_api_add_event(const esphome_api_event_config_t *config);
+esphome_api_entity_t *esphome_api_add_alarm(const esphome_api_alarm_config_t *config);
+esphome_api_entity_t *esphome_api_add_date(const esphome_api_date_config_t *config);
+esphome_api_entity_t *esphome_api_add_time(const esphome_api_time_config_t *config);
+esphome_api_entity_t *esphome_api_add_datetime(const esphome_api_datetime_config_t *config);
+esphome_api_entity_t *esphome_api_add_siren(const esphome_api_siren_config_t *config);
+esphome_api_entity_t *esphome_api_add_update(const esphome_api_update_config_t *config);
 
 /**
  * Starts listening and, on ESP-IDF, advertises the device over mDNS. The
@@ -553,8 +700,8 @@ int esphome_api_start(void);
  * State updates. Safe from any thread. Clients get the latest value; several
  * updates in quick succession may be merged into one. Until the first publish
  * an entity is reported as having no state ("unknown" in Home Assistant);
- * lights, covers, fans and valves are not reported at all until then, because
- * the protocol cannot say "unknown" for them.
+ * lights, covers, fans, valves, sirens and alarm panels are not reported at
+ * all until then, because the protocol cannot say "unknown" for them.
  */
 void esphome_api_sensor_publish(esphome_api_entity_t *sensor, float value);
 void esphome_api_binary_sensor_publish(esphome_api_entity_t *binary_sensor, bool state);
@@ -572,6 +719,14 @@ void esphome_api_lock_publish(esphome_api_entity_t *lock, esphome_api_lock_state
 void esphome_api_valve_publish(esphome_api_entity_t *valve, const esphome_api_valve_state_t *state);
 /** The text is copied; anything beyond 255 bytes is cut off. */
 void esphome_api_text_publish(esphome_api_entity_t *text, const char *value);
+void esphome_api_alarm_publish(esphome_api_entity_t *alarm, esphome_api_alarm_state_t state);
+/** Ignored unless month is 1..12 and day is 1..31. */
+void esphome_api_date_publish(esphome_api_entity_t *date, uint16_t year, uint8_t month, uint8_t day);
+/** Ignored unless hour is 0..23 and minute and second are 0..59. */
+void esphome_api_time_publish(esphome_api_entity_t *time, uint8_t hour, uint8_t minute, uint8_t second);
+void esphome_api_datetime_publish(esphome_api_entity_t *datetime, uint32_t epoch_seconds);
+void esphome_api_siren_publish(esphome_api_entity_t *siren, bool on);
+void esphome_api_update_publish(esphome_api_entity_t *update, const esphome_api_update_state_t *state);
 
 /**
  * Sends an event to the clients connected right now; type must be one of the

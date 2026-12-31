@@ -179,6 +179,74 @@ static void on_text(esphome_api_entity_t *text, const char *value, void *ctx)
     esphome_api_event_fire(s_doorbell, value);
 }
 
+/* The panel disarms only with the code 4321. */
+static void on_alarm(esphome_api_entity_t *alarm, esphome_api_alarm_command_t command, const char *code, void *ctx)
+{
+    (void)ctx;
+    if (command == ESPHOME_API_ALARM_DISARM) {
+        if (code && strcmp(code, "4321") == 0) {
+            esphome_api_alarm_publish(alarm, ESPHOME_API_ALARM_STATE_DISARMED);
+        }
+    } else if (command == ESPHOME_API_ALARM_TRIGGER) {
+        esphome_api_alarm_publish(alarm, ESPHOME_API_ALARM_STATE_TRIGGERED);
+    } else {
+        esphome_api_alarm_publish(alarm, command == ESPHOME_API_ALARM_ARM_AWAY ? ESPHOME_API_ALARM_STATE_ARMED_AWAY
+                                                                               : ESPHOME_API_ALARM_STATE_ARMED_HOME);
+    }
+}
+
+static void on_date(esphome_api_entity_t *date, uint16_t year, uint8_t month, uint8_t day, void *ctx)
+{
+    (void)ctx;
+    esphome_api_date_publish(date, year, month, day);
+}
+
+static void on_time(esphome_api_entity_t *time, uint8_t hour, uint8_t minute, uint8_t second, void *ctx)
+{
+    (void)ctx;
+    esphome_api_time_publish(time, hour, minute, second);
+}
+
+static void on_datetime(esphome_api_entity_t *datetime, uint32_t epoch_seconds, void *ctx)
+{
+    (void)ctx;
+    esphome_api_datetime_publish(datetime, epoch_seconds);
+}
+
+/* The status text sensor shows what the siren was asked to do. */
+static void on_siren(esphome_api_entity_t *siren, const esphome_api_siren_command_t *cmd, void *ctx)
+{
+    char text[96];
+    snprintf(text, sizeof(text), "siren tone=%s duration=%u volume=%.2f", cmd->has_tone ? cmd->tone : "-",
+             cmd->has_duration ? (unsigned)cmd->duration_s : 0, cmd->has_volume ? (double)cmd->volume : 0.0);
+    esphome_api_text_sensor_publish(ctx, text);
+    if (cmd->has_on) {
+        esphome_api_siren_publish(siren, cmd->on);
+    }
+}
+
+static void on_update(esphome_api_entity_t *update, esphome_api_update_command_t command, void *ctx)
+{
+    (void)ctx;
+    if (command == ESPHOME_API_UPDATE_CHECK) {
+        esphome_api_update_publish(update, &(esphome_api_update_state_t){
+            .current_version = "1.0.0",
+            .latest_version = "1.1.0",
+            .title = "Host Test Firmware",
+            .release_summary = "Fixes",
+            .release_url = "https://example.com/release",
+        });
+    } else {
+        esphome_api_update_publish(update, &(esphome_api_update_state_t){
+            .current_version = "1.0.0",
+            .latest_version = "1.1.0",
+            .in_progress = true,
+            .has_progress = true,
+            .progress = 40.0f,
+        });
+    }
+}
+
 /* Pressing the button adds two entities while clients are connected. */
 static void on_press(esphome_api_entity_t *button, void *ctx)
 {
@@ -341,6 +409,44 @@ int main(int argc, char **argv)
         !valve || !label || !s_doorbell) {
         return 1;
     }
+    esphome_api_entity_t *alarm = esphome_api_add_alarm(&(esphome_api_alarm_config_t){
+        .entity = { .name = "House Alarm" },
+        .features = ESPHOME_API_ALARM_FEATURE_ARM_HOME | ESPHOME_API_ALARM_FEATURE_ARM_AWAY |
+                    ESPHOME_API_ALARM_FEATURE_TRIGGER,
+        .requires_code = true,
+        .on_command = on_alarm,
+    });
+    esphome_api_entity_t *date = esphome_api_add_date(&(esphome_api_date_config_t){
+        .entity = { .name = "Holiday", .icon = "mdi:calendar" },
+        .on_command = on_date,
+    });
+    esphome_api_entity_t *alarm_time = esphome_api_add_time(&(esphome_api_time_config_t){
+        .entity = { .name = "Wake Time" },
+        .on_command = on_time,
+    });
+    esphome_api_entity_t *datetime = esphome_api_add_datetime(&(esphome_api_datetime_config_t){
+        .entity = { .name = "Next Run" },
+        .on_command = on_datetime,
+    });
+    esphome_api_entity_t *siren = esphome_api_add_siren(&(esphome_api_siren_config_t){
+        .entity = { .name = "Siren" },
+        .tones = { "Beep", "Wail" },
+        .supports_duration = true,
+        .supports_volume = true,
+        .on_command = on_siren,
+        .ctx = status,
+    });
+    esphome_api_entity_t *update = esphome_api_add_update(&(esphome_api_update_config_t){
+        .entity = { .name = "Firmware", .device_class = "firmware" },
+        .on_command = on_update,
+    });
+    if (!alarm || !date || !alarm_time || !datetime || !siren || !update) {
+        return 1;
+    }
+    /* Out of range, so ignored. */
+    esphome_api_date_publish(date, 2026, 13, 1);
+    esphome_api_time_publish(alarm_time, 24, 0, 0);
+    esphome_api_time_publish(alarm_time, 6, 30, 0);
     /* Refused: an event without types, and a fan preset too long for the command buffer. */
     if (esphome_api_add_event(&(esphome_api_event_config_t){ .entity = { .name = "No Types" } }) ||
         esphome_api_add_fan(&(esphome_api_fan_config_t){

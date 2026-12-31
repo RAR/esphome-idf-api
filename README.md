@@ -15,17 +15,20 @@ contains no ESPHome source code and does not depend on the ESPHome framework.
 | Plaintext transport | Done |
 | Noise encryption (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) | Done |
 | Sensor, binary sensor, text sensor, switch, number, select, text, button, event | Done |
-| Light, cover, valve, fan, climate, lock | Done |
+| Light, cover, valve, fan, climate, lock, siren, alarm control panel | Done |
+| Date, time, datetime, update | Done |
 | Adding entities after start | Done |
 | mDNS advertisement (`_esphomelib._tcp`) | Done |
-| Other entity types (alarm panel, date/time, media player, siren, update, water heater, camera) | Not implemented |
+| Media player, water heater, camera | Not implemented |
 | Logs, time, actions | Not implemented |
 | Removing entities | Not implemented |
 
 The protocol core is tested on a desktop host against `aioesphomeapi`, the
 client library Home Assistant uses, in both plaintext and encrypted mode. The
 component and `examples/basic` build without warnings for `esp32s3` on ESP-IDF
-5.5.6, and the client checks pass against an ESP32-S3 in encrypted mode.
+5.5.6, and client checks pass against an ESP32-S3 in encrypted mode for the
+entity types in the example. Select, valve, siren, alarm control panel,
+date/time and update have only been run on the host.
 The same board has been added to Home Assistant's ESPHome integration both in
 plaintext and with an encryption key.
 ESP-IDF 6 is untested.
@@ -125,17 +128,19 @@ complete project.
 - A light command carries only what Home Assistant asked to change (see the
   `has_` flags). Transitions, flashes and effects are passed through for the
   application to implement; the component does no fading itself.
-- Lights, covers, valves and fans have no "unknown" state in the protocol, so
+- Lights, covers, valves, fans, sirens and alarm panels have no "unknown" state in the protocol, so
   nothing is sent for them until their first publish. Publish an initial state
   after starting.
 - Climate, fan, cover and valve commands work like light commands: only the
   parts with a `has_` flag were requested.
-- A lock's code is passed to the callback as received; checking it is the
-  application's job. A text value outside the configured length limits is
+- A lock's or alarm panel's code is passed to the callback as received;
+  checking it is the application's job. A text value outside the configured length limits is
   dropped before the callback.
 - An event is sent to the clients connected when it fires and is not stored.
   Two events on one entity within the poll interval are merged into the later
   one, so do not rely on it for bursts.
+- Date and time commands are range-checked (month 1..12, day 1..31, hour
+  0..23) but not checked against the calendar.
 - Options (client slots, entity limit, stack size, mDNS, encryption support)
   are under "ESPHome native API" in menuconfig. Encryption support enables
   ChaCha20-Poly1305 in mbedtls and uses its PSA Crypto API.

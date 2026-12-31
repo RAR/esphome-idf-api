@@ -89,19 +89,37 @@ enum {
     MSG_LIST_ENTITIES_SELECT = 52,
     MSG_SELECT_STATE = 53,
     MSG_SELECT_COMMAND = 54,
+    MSG_LIST_ENTITIES_SIREN = 55,
+    MSG_SIREN_STATE = 56,
+    MSG_SIREN_COMMAND = 57,
     MSG_LIST_ENTITIES_LOCK = 58,
     MSG_LOCK_STATE = 59,
     MSG_LOCK_COMMAND = 60,
     MSG_LIST_ENTITIES_BUTTON = 61,
     MSG_BUTTON_COMMAND = 62,
+    MSG_LIST_ENTITIES_ALARM = 94,
+    MSG_ALARM_STATE = 95,
+    MSG_ALARM_COMMAND = 96,
     MSG_LIST_ENTITIES_TEXT = 97,
     MSG_TEXT_STATE = 98,
     MSG_TEXT_COMMAND = 99,
+    MSG_LIST_ENTITIES_DATE = 100,
+    MSG_DATE_STATE = 101,
+    MSG_DATE_COMMAND = 102,
+    MSG_LIST_ENTITIES_TIME = 103,
+    MSG_TIME_STATE = 104,
+    MSG_TIME_COMMAND = 105,
     MSG_LIST_ENTITIES_EVENT = 107,
     MSG_EVENT = 108,
     MSG_LIST_ENTITIES_VALVE = 109,
     MSG_VALVE_STATE = 110,
     MSG_VALVE_COMMAND = 111,
+    MSG_LIST_ENTITIES_DATETIME = 112,
+    MSG_DATETIME_STATE = 113,
+    MSG_DATETIME_COMMAND = 114,
+    MSG_LIST_ENTITIES_UPDATE = 116,
+    MSG_UPDATE_STATE = 117,
+    MSG_UPDATE_COMMAND = 118,
     MSG_DEVICE_CAPABILITIES_REQUEST = 149,
     MSG_DEVICE_CAPABILITIES_RESPONSE = 150,
 };
@@ -122,6 +140,12 @@ typedef enum {
     EA_VALVE,
     EA_TEXT,
     EA_EVENT,
+    EA_ALARM,
+    EA_DATE,
+    EA_TIME,
+    EA_DATETIME,
+    EA_SIREN,
+    EA_UPDATE,
 } ea_entity_type_t;
 
 /* Extra data of the larger entity types, allocated only for those. */
@@ -177,6 +201,19 @@ typedef struct {
     char preset[ESPHOME_API_FAN_PRESET_LEN];
 } ea_fan_t;
 
+/* Guarded by s_lock. */
+typedef struct {
+    char current_version[32];
+    char latest_version[32];
+    char title[64];
+    char release_summary[256];
+    char release_url[128];
+    bool in_progress;
+    bool has_progress;
+    float progress;
+} ea_update_t;
+
+_Static_assert(ESPHOME_API_SIREN_MAX_TONES <= ESPHOME_API_SELECT_MAX_OPTIONS, "tones share the options array");
 _Static_assert(ESPHOME_API_EVENT_MAX_TYPES <= ESPHOME_API_SELECT_MAX_OPTIONS, "event types share the options array");
 
 /* Transport of a connection, chosen from the first byte the client sends. */
@@ -206,7 +243,11 @@ struct esphome_api_entity {
     float step;
     int mode;         /* numbers and texts */
     bool supports_open; /* locks */
-    bool requires_code;
+    bool requires_code; /* locks and alarm panels */
+    bool requires_code_to_arm;
+    bool supports_duration; /* sirens */
+    bool supports_volume;
+    uint32_t features; /* alarm panels */
     char *pattern;    /* texts: pattern; locks: code format */
     union {
         esphome_api_switch_cb_t on_switch;
@@ -220,19 +261,27 @@ struct esphome_api_entity {
         esphome_api_lock_cb_t on_lock;
         esphome_api_valve_cb_t on_valve;
         esphome_api_text_cb_t on_text;
+        esphome_api_alarm_cb_t on_alarm;
+        esphome_api_date_cb_t on_date;
+        esphome_api_time_cb_t on_time;
+        esphome_api_datetime_cb_t on_datetime;
+        esphome_api_siren_cb_t on_siren;
+        esphome_api_update_cb_t on_update;
     } cb;
     void *ctx;
     ea_light_t *light;
     ea_cover_t *cover; /* covers and valves */
     ea_climate_t *climate;
     ea_fan_t *fan;
-    char **options; /* selects and events: ESPHOME_API_SELECT_MAX_OPTIONS slots, NULL after the last */
+    ea_update_t *update;
+    /* Selects, events and sirens: ESPHOME_API_SELECT_MAX_OPTIONS slots, NULL after the last. */
+    char **options;
 
     /* Guarded by s_lock. */
     bool has_state;
     float value; /* sensors and numbers */
-    bool on;     /* binary sensors and switches */
-    int lock_state;
+    bool on;     /* binary sensors, switches and sirens */
+    uint32_t uval; /* lock and alarm state; date and time as three bytes; datetime as epoch seconds */
     char *text;  /* text sensors, texts, selects and the last event type */
     uint32_t dirty; /* one bit per client slot that still needs this state */
 };
@@ -637,6 +686,37 @@ static void encode_list_entity(ea_pb_writer_t *w, const esphome_api_entity_t *e,
         ea_pb_put_string(w, 10, e->pattern);
         ea_pb_put_varint(w, 11, (uint64_t)e->mode);
         break;
+    case EA_ALARM:
+        *type = MSG_LIST_ENTITIES_ALARM;
+        ea_pb_put_string(w, 5, e->icon);
+        ea_pb_put_bool(w, 6, e->disabled_by_default);
+        ea_pb_put_varint(w, 7, (uint64_t)e->category);
+        ea_pb_put_varint(w, 8, e->features);
+        ea_pb_put_bool(w, 9, e->requires_code);
+        ea_pb_put_bool(w, 10, e->requires_code_to_arm);
+        break;
+    case EA_DATE:
+    case EA_TIME:
+    case EA_DATETIME:
+    case EA_UPDATE:
+        *type = e->type == EA_DATE ? MSG_LIST_ENTITIES_DATE : e->type == EA_TIME ? MSG_LIST_ENTITIES_TIME :
+                e->type == EA_DATETIME ? MSG_LIST_ENTITIES_DATETIME : MSG_LIST_ENTITIES_UPDATE;
+        ea_pb_put_string(w, 5, e->icon);
+        ea_pb_put_bool(w, 6, e->disabled_by_default);
+        ea_pb_put_varint(w, 7, (uint64_t)e->category);
+        if (e->type == EA_UPDATE) {
+            ea_pb_put_string(w, 8, e->device_class);
+        }
+        break;
+    case EA_SIREN:
+        *type = MSG_LIST_ENTITIES_SIREN;
+        ea_pb_put_string(w, 5, e->icon);
+        ea_pb_put_bool(w, 6, e->disabled_by_default);
+        put_strings(w, 7, e->options, ESPHOME_API_SIREN_MAX_TONES);
+        ea_pb_put_bool(w, 8, e->supports_duration);
+        ea_pb_put_bool(w, 9, e->supports_volume);
+        ea_pb_put_varint(w, 10, (uint64_t)e->category);
+        break;
     case EA_EVENT:
         *type = MSG_LIST_ENTITIES_EVENT;
         ea_pb_put_string(w, 5, e->icon);
@@ -749,8 +829,45 @@ static void encode_state(ea_pb_writer_t *w, const esphome_api_entity_t *e, uint3
     }
     case EA_LOCK:
         *type = MSG_LOCK_STATE;
-        ea_pb_put_varint(w, 2, e->has_state ? (uint64_t)e->lock_state : 0); /* 0 is "none" */
+        ea_pb_put_varint(w, 2, e->has_state ? (uint64_t)e->uval : 0); /* 0 is "none" */
         break;
+    case EA_ALARM:
+        *type = MSG_ALARM_STATE;
+        ea_pb_put_varint(w, 2, e->uval);
+        break;
+    case EA_DATE:
+    case EA_TIME:
+        *type = e->type == EA_DATE ? MSG_DATE_STATE : MSG_TIME_STATE;
+        ea_pb_put_bool(w, 2, !e->has_state);
+        ea_pb_put_varint(w, 3, e->uval >> 16); /* year or hour */
+        ea_pb_put_varint(w, 4, (e->uval >> 8) & 0xFF);
+        ea_pb_put_varint(w, 5, e->uval & 0xFF);
+        break;
+    case EA_DATETIME:
+        *type = MSG_DATETIME_STATE;
+        ea_pb_put_bool(w, 2, !e->has_state);
+        if (e->uval) {
+            ea_pb_put_fixed32(w, 3, e->uval);
+        }
+        break;
+    case EA_SIREN:
+        *type = MSG_SIREN_STATE;
+        ea_pb_put_bool(w, 2, e->on);
+        break;
+    case EA_UPDATE: {
+        const ea_update_t *u = e->update;
+        *type = MSG_UPDATE_STATE;
+        ea_pb_put_bool(w, 2, !e->has_state);
+        ea_pb_put_bool(w, 3, u->in_progress);
+        ea_pb_put_bool(w, 4, u->has_progress);
+        ea_pb_put_float(w, 5, u->progress);
+        ea_pb_put_string(w, 6, u->current_version);
+        ea_pb_put_string(w, 7, u->latest_version);
+        ea_pb_put_string(w, 8, u->title);
+        ea_pb_put_string(w, 9, u->release_summary);
+        ea_pb_put_string(w, 10, u->release_url);
+        break;
+    }
     case EA_BUTTON:
         break;
     }
@@ -1038,7 +1155,99 @@ static size_t utf8_length(const char *text)
     return n;
 }
 
-/* Lock and text commands: key, then a number and/or a string. */
+static void handle_siren_command(const uint8_t *data, size_t len)
+{
+    esphome_api_siren_command_t cmd = { 0 };
+    uint32_t key = 0;
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        bool flag = f.wire == EA_WIRE_VARINT && f.value != 0;
+        switch (f.number) {
+        case 1: key = (uint32_t)f.value; break;
+        case 2: cmd.has_on = flag; break;
+        case 3: cmd.on = flag; break;
+        case 4: cmd.has_tone = flag; break;
+        case 5: field_string(&f, cmd.tone, sizeof(cmd.tone)); break;
+        case 6: cmd.has_duration = flag; break;
+        case 7: cmd.duration_s = (uint32_t)f.value; break;
+        case 8: cmd.has_volume = flag; break;
+        case 9: cmd.volume = f.wire == EA_WIRE_FIXED32 ? field_float(&f) : 0.0f; break;
+        default: break;
+        }
+    }
+    esphome_api_entity_t *e = find_entity(EA_SIREN, key);
+    if (e && e->cb.on_siren) {
+        e->cb.on_siren(e, &cmd, e->ctx);
+    }
+}
+
+static bool date_valid(uint32_t year, uint32_t month, uint32_t day)
+{
+    return year <= UINT16_MAX && month >= 1 && month <= 12 && day >= 1 && day <= 31;
+}
+
+static bool time_valid(uint32_t hour, uint32_t minute, uint32_t second)
+{
+    return hour <= 23 && minute <= 59 && second <= 59;
+}
+
+/* Date, time, datetime and update commands: key, then up to three numbers. */
+static void handle_numeric_command(ea_entity_type_t type, const uint8_t *data, size_t len)
+{
+    uint32_t key = 0;
+    uint32_t v[3] = { 0, 0, 0 };
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        if (f.number == 1 && f.wire == EA_WIRE_FIXED32) {
+            key = (uint32_t)f.value;
+        } else if (f.number >= 2 && f.number <= 4 && (f.wire == EA_WIRE_VARINT || f.wire == EA_WIRE_FIXED32)) {
+            v[f.number - 2] = f.value > UINT32_MAX ? UINT32_MAX : (uint32_t)f.value;
+        }
+    }
+    esphome_api_entity_t *e = find_entity(type, key);
+    if (!e) {
+        return;
+    }
+    if (type == EA_DATE && date_valid(v[0], v[1], v[2])) {
+        if (e->cb.on_date) {
+            e->cb.on_date(e, (uint16_t)v[0], (uint8_t)v[1], (uint8_t)v[2], e->ctx);
+        }
+    } else if (type == EA_TIME && time_valid(v[0], v[1], v[2])) {
+        if (e->cb.on_time) {
+            e->cb.on_time(e, (uint8_t)v[0], (uint8_t)v[1], (uint8_t)v[2], e->ctx);
+        }
+    } else if (type == EA_DATETIME) {
+        if (e->cb.on_datetime) {
+            e->cb.on_datetime(e, v[0], e->ctx);
+        }
+    } else if (type == EA_UPDATE && (v[0] == ESPHOME_API_UPDATE_INSTALL || v[0] == ESPHOME_API_UPDATE_CHECK)) {
+        if (e->cb.on_update) {
+            e->cb.on_update(e, (esphome_api_update_command_t)v[0], e->ctx);
+        }
+    } else {
+        EA_LOGW("\"%s\": command value out of range, dropped", e->name);
+    }
+}
+
+/* The feature an alarm panel needs for a command; 0 if it needs none. */
+static uint32_t alarm_feature(uint32_t command)
+{
+    switch (command) {
+    case ESPHOME_API_ALARM_ARM_AWAY: return ESPHOME_API_ALARM_FEATURE_ARM_AWAY;
+    case ESPHOME_API_ALARM_ARM_HOME: return ESPHOME_API_ALARM_FEATURE_ARM_HOME;
+    case ESPHOME_API_ALARM_ARM_NIGHT: return ESPHOME_API_ALARM_FEATURE_ARM_NIGHT;
+    case ESPHOME_API_ALARM_ARM_VACATION: return ESPHOME_API_ALARM_FEATURE_ARM_VACATION;
+    case ESPHOME_API_ALARM_ARM_CUSTOM_BYPASS: return ESPHOME_API_ALARM_FEATURE_ARM_CUSTOM_BYPASS;
+    case ESPHOME_API_ALARM_TRIGGER: return ESPHOME_API_ALARM_FEATURE_TRIGGER;
+    default: return 0;
+    }
+}
+
+/* Lock, alarm panel and text commands: key, then a number and/or a string. */
 static void handle_string_command(ea_entity_type_t type, const uint8_t *data, size_t len)
 {
     char text[EA_TEXT_MAX + 1] = "";
@@ -1055,7 +1264,7 @@ static void handle_string_command(ea_entity_type_t type, const uint8_t *data, si
             command = (uint32_t)f.value;
         } else if (f.number == 3 && f.wire == EA_WIRE_VARINT) {
             has_code = f.value != 0;
-        } else if (f.number == (type == EA_LOCK ? 4u : 2u) && f.wire == EA_WIRE_LEN) {
+        } else if (f.number == (type == EA_LOCK ? 4u : type == EA_ALARM ? 3u : 2u) && f.wire == EA_WIRE_LEN) {
             if (f.len > EA_TEXT_MAX) {
                 EA_LOGW("command text of %u bytes is too long, dropped", (unsigned)f.len);
                 return;
@@ -1073,6 +1282,15 @@ static void handle_string_command(ea_entity_type_t type, const uint8_t *data, si
         } else if (e->cb.on_lock) {
             /* Clients send the code without setting has_code, so a non-empty code counts too. */
             e->cb.on_lock(e, (esphome_api_lock_command_t)command, has_code || *text ? text : NULL, e->ctx);
+        }
+        return;
+    }
+    if (type == EA_ALARM) {
+        uint32_t feature = alarm_feature(command);
+        if (command > ESPHOME_API_ALARM_TRIGGER || (feature & ~e->features)) {
+            EA_LOGW("alarm \"%s\": unsupported command %u", e->name, (unsigned)command);
+        } else if (e->cb.on_alarm) {
+            e->cb.on_alarm(e, (esphome_api_alarm_command_t)command, *text ? text : NULL, e->ctx);
         }
         return;
     }
@@ -1247,6 +1465,24 @@ static void handle_message(ea_conn_t *c, uint32_t type, const uint8_t *data, siz
         break;
     case MSG_TEXT_COMMAND:
         handle_string_command(EA_TEXT, data, len);
+        break;
+    case MSG_ALARM_COMMAND:
+        handle_string_command(EA_ALARM, data, len);
+        break;
+    case MSG_DATE_COMMAND:
+        handle_numeric_command(EA_DATE, data, len);
+        break;
+    case MSG_TIME_COMMAND:
+        handle_numeric_command(EA_TIME, data, len);
+        break;
+    case MSG_DATETIME_COMMAND:
+        handle_numeric_command(EA_DATETIME, data, len);
+        break;
+    case MSG_UPDATE_COMMAND:
+        handle_numeric_command(EA_UPDATE, data, len);
+        break;
+    case MSG_SIREN_COMMAND:
+        handle_siren_command(data, len);
         break;
     default:
         /* Log, time, service and other subscriptions are not implemented. */
@@ -1500,8 +1736,8 @@ static void conn_service(ea_conn_t *c, int64_t now)
             if (!(e->dirty & bit)) {
                 continue;
             }
-            if (!e->has_state &&
-                (e->type == EA_LIGHT || e->type == EA_COVER || e->type == EA_FAN || e->type == EA_VALVE)) {
+            if (!e->has_state && (e->type == EA_LIGHT || e->type == EA_COVER || e->type == EA_FAN ||
+                                  e->type == EA_VALVE || e->type == EA_SIREN || e->type == EA_ALARM)) {
                 e->dirty &= ~bit; /* these cannot say "no state yet", so say nothing */
                 continue;
             }
@@ -1722,6 +1958,7 @@ static void entity_free(esphome_api_entity_t *e)
         }
     }
     free(e->fan);
+    free(e->update);
     free(e->pattern);
     free(e->text);
     if (e->options) {
@@ -2076,6 +2313,84 @@ esphome_api_entity_t *esphome_api_add_event(const esphome_api_event_config_t *co
     return entity_register(e);
 }
 
+esphome_api_entity_t *esphome_api_add_alarm(const esphome_api_alarm_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_ALARM, &config->entity, NULL) : NULL;
+    if (e) {
+        e->features = config->features;
+        e->requires_code = config->requires_code;
+        e->requires_code_to_arm = config->requires_code_to_arm;
+        e->cb.on_alarm = config->on_command;
+        e->ctx = config->ctx;
+    }
+    return entity_register(e);
+}
+
+esphome_api_entity_t *esphome_api_add_date(const esphome_api_date_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_DATE, &config->entity, NULL) : NULL;
+    if (e) {
+        e->cb.on_date = config->on_command;
+        e->ctx = config->ctx;
+    }
+    return entity_register(e);
+}
+
+esphome_api_entity_t *esphome_api_add_time(const esphome_api_time_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_TIME, &config->entity, NULL) : NULL;
+    if (e) {
+        e->cb.on_time = config->on_command;
+        e->ctx = config->ctx;
+    }
+    return entity_register(e);
+}
+
+esphome_api_entity_t *esphome_api_add_datetime(const esphome_api_datetime_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_DATETIME, &config->entity, NULL) : NULL;
+    if (e) {
+        e->cb.on_datetime = config->on_command;
+        e->ctx = config->ctx;
+    }
+    return entity_register(e);
+}
+
+esphome_api_entity_t *esphome_api_add_siren(const esphome_api_siren_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_SIREN, &config->entity, NULL) : NULL;
+    if (!e) {
+        return NULL;
+    }
+    e->options = calloc(ESPHOME_API_SELECT_MAX_OPTIONS, sizeof(char *));
+    if (!e->options ||
+        !copy_strings(e->options, config->tones, ESPHOME_API_SIREN_MAX_TONES, ESPHOME_API_SIREN_TONE_LEN)) {
+        entity_free(e);
+        return NULL;
+    }
+    e->supports_duration = config->supports_duration;
+    e->supports_volume = config->supports_volume;
+    e->cb.on_siren = config->on_command;
+    e->ctx = config->ctx;
+    return entity_register(e);
+}
+
+esphome_api_entity_t *esphome_api_add_update(const esphome_api_update_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_UPDATE, &config->entity, NULL) : NULL;
+    if (!e) {
+        return NULL;
+    }
+    e->update = calloc(1, sizeof(*e->update));
+    if (!e->update) {
+        entity_free(e);
+        return NULL;
+    }
+    e->cb.on_update = config->on_command;
+    e->ctx = config->ctx;
+    return entity_register(e);
+}
+
 int esphome_api_start(void)
 {
     if (!s || s->listen_fd >= 0) {
@@ -2296,9 +2611,86 @@ void esphome_api_lock_publish(esphome_api_entity_t *lock, esphome_api_lock_state
         return;
     }
     pthread_mutex_lock(&s_lock);
-    lock->lock_state = state;
+    lock->uval = (uint32_t)state;
     lock->has_state = true;
     lock->dirty = UINT32_MAX;
+    pthread_mutex_unlock(&s_lock);
+}
+
+static void publish_uval(esphome_api_entity_t *e, ea_entity_type_t type, uint32_t value)
+{
+    if (!e || e->type != type) {
+        return;
+    }
+    pthread_mutex_lock(&s_lock);
+    e->uval = value;
+    e->has_state = true;
+    e->dirty = UINT32_MAX;
+    pthread_mutex_unlock(&s_lock);
+}
+
+void esphome_api_alarm_publish(esphome_api_entity_t *alarm, esphome_api_alarm_state_t state)
+{
+    publish_uval(alarm, EA_ALARM, (uint32_t)state);
+}
+
+void esphome_api_date_publish(esphome_api_entity_t *date, uint16_t year, uint8_t month, uint8_t day)
+{
+    if (date_valid(year, month, day)) {
+        publish_uval(date, EA_DATE, (uint32_t)year << 16 | (uint32_t)month << 8 | day);
+    }
+}
+
+void esphome_api_time_publish(esphome_api_entity_t *time, uint8_t hour, uint8_t minute, uint8_t second)
+{
+    if (time_valid(hour, minute, second)) {
+        publish_uval(time, EA_TIME, (uint32_t)hour << 16 | (uint32_t)minute << 8 | second);
+    }
+}
+
+void esphome_api_datetime_publish(esphome_api_entity_t *datetime, uint32_t epoch_seconds)
+{
+    publish_uval(datetime, EA_DATETIME, epoch_seconds);
+}
+
+void esphome_api_siren_publish(esphome_api_entity_t *siren, bool on)
+{
+    publish(siren, EA_SIREN, 0.0f, on);
+}
+
+/* Copies a string into a fixed buffer without cutting a UTF-8 sequence in half. */
+static void copy_text(char *out, size_t cap, const char *text)
+{
+    size_t len = text ? strlen(text) : 0;
+    if (len > cap - 1) {
+        len = cap - 1;
+        while (len > 0 && ((unsigned char)text[len] & 0xC0) == 0x80) {
+            len--;
+        }
+    }
+    if (len) {
+        memcpy(out, text, len);
+    }
+    out[len] = '\0';
+}
+
+void esphome_api_update_publish(esphome_api_entity_t *update, const esphome_api_update_state_t *state)
+{
+    if (!update || update->type != EA_UPDATE || !state) {
+        return;
+    }
+    ea_update_t *u = update->update;
+    pthread_mutex_lock(&s_lock);
+    copy_text(u->current_version, sizeof(u->current_version), state->current_version);
+    copy_text(u->latest_version, sizeof(u->latest_version), state->latest_version);
+    copy_text(u->title, sizeof(u->title), state->title);
+    copy_text(u->release_summary, sizeof(u->release_summary), state->release_summary);
+    copy_text(u->release_url, sizeof(u->release_url), state->release_url);
+    u->in_progress = state->in_progress;
+    u->has_progress = state->has_progress;
+    u->progress = state->progress;
+    update->has_state = true;
+    update->dirty = UINT32_MAX;
     pthread_mutex_unlock(&s_lock);
 }
 

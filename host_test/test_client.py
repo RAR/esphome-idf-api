@@ -15,6 +15,12 @@ from pathlib import Path
 from aioesphomeapi import (
     APIClient,
     APIVersion,
+    AlarmControlPanelInfo,
+    DateInfo,
+    DateTimeInfo,
+    SirenInfo,
+    TimeInfo,
+    UpdateInfo,
     ClimateInfo,
     CoverInfo,
     EventInfo,
@@ -42,6 +48,7 @@ INITIAL = sorted(
     ["Add Entities", "Blind", "Front Door", "Lamp", "Level", "Mode", "Never Published", "Offset"]
     + ["Plain Light", "Relay", "Status", "Temperature", "Thermostat", "Plain Climate", "Ceiling Fan"]
     + ["Front Lock", "Plain Lock", "Water Valve", "Label", "Doorbell"]
+    + ["House Alarm", "Holiday", "Wake Time", "Next Run", "Siren", "Firmware"]
 )
 BINARY = Path(__file__).parent / "build" / "host_test"
 
@@ -137,10 +144,10 @@ async def run(psk):
 
     client.subscribe_states(on_state)
     # The button has no state; the blind and the plain light have not published one.
-    # Nor have the fan and the valve, and an event is not a state.
-    await wait_for(lambda: len(states) == 14, "initial states")
+    # Nor have the fan, the valve, the siren and the alarm panel, and an event is not a state.
+    await wait_for(lambda: len(states) == 18, "initial states")
     await asyncio.sleep(0.1)
-    assert len(states) == 14, sorted(type(s).__name__ for s in states.values())
+    assert len(states) == 18, sorted(type(s).__name__ for s in states.values())
     mode = by_name["Mode"]
     assert mode.options == ["Eco", "Comfort", "Boost"] and states[mode.key].state == "Eco"
     st = states[lamp.key]
@@ -297,14 +304,76 @@ async def run(psk):
     assert sum(1 for s in history if s.key == bell.key) == 1
     print("text and event ok")
 
+    alarm = by_name["House Alarm"]
+    assert isinstance(alarm, AlarmControlPanelInfo) and alarm.supported_features == 1 | 2 | 8, alarm
+    assert alarm.requires_code and not alarm.requires_code_to_arm, alarm
+    assert alarm.key not in states
+    client.alarm_control_panel_command(alarm.key, 3)  # arm night: not a feature of this panel, dropped
+    client.alarm_control_panel_command(alarm.key, 1)  # arm away
+    await wait_for(lambda: alarm.key in states, "alarm state")
+    assert int(states[alarm.key].state) == 2, states[alarm.key]
+    client.alarm_control_panel_command(alarm.key, 0, code="0000")  # wrong code: stays armed
+    client.alarm_control_panel_command(alarm.key, 6)  # trigger
+    await wait_for(lambda: int(states[alarm.key].state) == 9, "alarm triggered")
+    client.alarm_control_panel_command(alarm.key, 0, code="4321")
+    await wait_for(lambda: int(states[alarm.key].state) == 0, "alarm disarmed")
+    assert [int(s.state) for s in history if s.key == alarm.key] == [2, 9, 0]
+
+    date, wake, run_at = by_name["Holiday"], by_name["Wake Time"], by_name["Next Run"]
+    assert isinstance(date, DateInfo) and isinstance(wake, TimeInfo) and isinstance(run_at, DateTimeInfo)
+    assert date.icon == "mdi:calendar"
+    assert states[date.key].missing_state and states[run_at.key].missing_state
+    st = states[wake.key]
+    assert not st.missing_state and (st.hour, st.minute, st.second) == (6, 30, 0), st
+    client.date_command(date.key, 2027, 2, 30)  # the server checks ranges, not the calendar
+    await wait_for(lambda: not states[date.key].missing_state, "date command")
+    st = states[date.key]
+    assert (st.year, st.month, st.day) == (2027, 2, 30), st
+    client.date_command(date.key, 2027, 0, 5)  # no month 0: dropped
+    client.time_command(wake.key, 23, 60, 0)  # no minute 60: dropped
+    client.time_command(wake.key, 0, 0, 59)
+    await wait_for(lambda: states[wake.key].second == 59, "time command")
+    st = states[wake.key]
+    assert (st.hour, st.minute) == (0, 0), st
+    client.datetime_command(run_at.key, 4102444800)  # 2100-01-01, beyond 2038
+    await wait_for(lambda: not states[run_at.key].missing_state, "datetime command")
+    assert states[run_at.key].epoch_seconds == 4102444800, states[run_at.key]
+    assert len([s for s in history if s.key == date.key]) == 2
+
+    siren = by_name["Siren"]
+    assert isinstance(siren, SirenInfo) and siren.tones == ["Beep", "Wail"], siren
+    assert siren.supports_duration and siren.supports_volume, siren
+    assert siren.key not in states
+    client.siren_command(siren.key, state=True, tone="Wail", volume=0.5, duration=30)
+    await wait_for(lambda: siren.key in states, "siren state")
+    assert states[siren.key].state is True
+    await wait_for(lambda: states[status.key].state == "siren tone=Wail duration=30 volume=0.50", "siren details")
+    client.siren_command(siren.key, state=False)
+    await wait_for(lambda: states[siren.key].state is False, "siren off")
+
+    update = by_name["Firmware"]
+    assert isinstance(update, UpdateInfo) and update.device_class == "firmware", update
+    assert states[update.key].missing_state
+    client.update_command(update.key, 2)  # check
+    await wait_for(lambda: not states[update.key].missing_state, "update check")
+    st = states[update.key]
+    assert (st.current_version, st.latest_version, st.title) == ("1.0.0", "1.1.0", "Host Test Firmware"), st
+    assert (st.release_summary, st.release_url) == ("Fixes", "https://example.com/release"), st
+    assert not st.in_progress and not st.has_progress
+    client.update_command(update.key, 1)  # install
+    await wait_for(lambda: states[update.key].in_progress, "update install")
+    st = states[update.key]
+    assert st.has_progress and st.progress == 40.0 and st.title == "", st
+    print("alarm, date, time, siren and update ok")
+
     # A second client gets its own full set of states.
     second = APIClient("127.0.0.1", PORT, None, noise_psk=psk)
     await second.connect(login=True)
     second_states = {}
     second.subscribe_states(lambda st: second_states.__setitem__(st.key, st))
-    await wait_for(lambda: len(second_states) == 17, "second client states")
+    await wait_for(lambda: len(second_states) == 23, "second client states")
     await asyncio.sleep(0.1)
-    assert len(second_states) == 17 and bell.key not in second_states, "an old event reached a new client"
+    assert len(second_states) == 23 and bell.key not in second_states, "an old event reached a new client"
     assert int(second_states[thermo.key].mode) == 0 and second_states[fan.key].preset_mode == "Breeze"
     assert second_states[blind.key].position == 0.0 and second_states[lamp.key].state is False
     assert math.isclose(second_states[level.key].state, 12.5)
@@ -324,7 +393,7 @@ async def run(psk):
     assert sorted(by_name) == sorted(INITIAL + ["Late Sensor", "Late Text"]), by_name
     again_states = {}
     again.subscribe_states(lambda st: again_states.__setitem__(st.key, st))
-    await wait_for(lambda: len(again_states) == 19, "states after adding entities")
+    await wait_for(lambda: len(again_states) == 25, "states after adding entities")
     assert math.isclose(again_states[by_name["Late Sensor"].key].state, 7.0)
     assert again_states[by_name["Late Text"].key].missing_state
     await again.disconnect()
