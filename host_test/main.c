@@ -21,6 +21,51 @@ static void on_number(esphome_api_entity_t *number, float value, void *ctx)
     esphome_api_number_publish(number, value);
 }
 
+/* Applies a light command the way a real driver would: only what was asked. */
+static void on_light(esphome_api_entity_t *light, const esphome_api_light_command_t *cmd, void *ctx)
+{
+    static esphome_api_light_state_t st = { .brightness = 1.0f };
+    static char effect[ESPHOME_API_LIGHT_EFFECT_LEN];
+    (void)ctx;
+    if (cmd->has_on) {
+        st.on = cmd->on;
+    }
+    if (cmd->has_brightness) {
+        st.brightness = cmd->brightness;
+    }
+    if (cmd->has_color_mode) {
+        st.color_mode = cmd->color_mode;
+    }
+    if (cmd->has_rgb) {
+        st.red = cmd->red;
+        st.green = cmd->green;
+        st.blue = cmd->blue;
+    }
+    if (cmd->has_color_temperature) {
+        st.color_temperature = cmd->color_temperature;
+    }
+    if (cmd->has_effect) {
+        snprintf(effect, sizeof(effect), "%s", cmd->effect);
+        st.effect = effect;
+    }
+    printf("light command: on=%d transition=%u\n", st.on, cmd->has_transition ? (unsigned)cmd->transition_ms : 0);
+    fflush(stdout);
+    esphome_api_light_publish(light, &st);
+}
+
+static void on_cover(esphome_api_entity_t *cover, const esphome_api_cover_command_t *cmd, void *ctx)
+{
+    static esphome_api_cover_state_t st;
+    (void)ctx;
+    if (cmd->stop) {
+        st.operation = ESPHOME_API_COVER_IDLE;
+    } else if (cmd->has_position) {
+        st.operation = cmd->position > st.position ? ESPHOME_API_COVER_OPENING : ESPHOME_API_COVER_CLOSING;
+        st.position = cmd->position;
+    }
+    esphome_api_cover_publish(cover, &st);
+}
+
 /* Pressing the button adds two entities while clients are connected. */
 static void on_press(esphome_api_entity_t *button, void *ctx)
 {
@@ -95,6 +140,26 @@ int main(int argc, char **argv)
         .name = "Status",
         .icon = "mdi:information",
     });
+    esphome_api_entity_t *lamp = esphome_api_add_light(&(esphome_api_light_config_t){
+        .entity = { .name = "Lamp", .icon = "mdi:lamp" },
+        .color_modes = { ESPHOME_API_COLOR_MODE_RGB, ESPHOME_API_COLOR_MODE_COLOR_TEMPERATURE },
+        .min_mireds = 153.0f,
+        .max_mireds = 500.0f,
+        .effects = { "Rainbow", "Strobe" },
+        .on_command = on_light,
+    });
+    esphome_api_entity_t *plain_light = esphome_api_add_light(&(esphome_api_light_config_t){
+        .entity = { .name = "Plain Light" },
+    });
+    esphome_api_entity_t *blind = esphome_api_add_cover(&(esphome_api_cover_config_t){
+        .entity = { .name = "Blind", .device_class = "blind" },
+        .supports_position = true,
+        .supports_stop = true,
+        .on_command = on_cover,
+    });
+    if (!lamp || !plain_light || !blind) {
+        return 1;
+    }
     if (!temp || !offset || !door || !never || !relay || !level || !button || !status) {
         return 1;
     }
@@ -110,6 +175,7 @@ int main(int argc, char **argv)
     esphome_api_switch_publish(relay, false);
     esphome_api_number_publish(level, 42.5f);
     esphome_api_text_sensor_publish(status, "héllo");
+    esphome_api_light_publish(lamp, &(esphome_api_light_state_t){ .on = true, .brightness = 0.5f, .red = 1.0f });
     for (int i = 0;; i++) {
         esphome_api_sensor_publish(temp, 20.0f + (float)(i % 50) * 0.1f);
         esphome_api_binary_sensor_publish(door, (i / 5) % 2);

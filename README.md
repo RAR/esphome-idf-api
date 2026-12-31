@@ -14,10 +14,10 @@ contains no ESPHome source code and does not depend on the ESPHome framework.
 |---|---|
 | Plaintext transport | Done |
 | Noise encryption (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) | Done |
-| Sensor, binary sensor, text sensor, switch, number, button | Done |
+| Sensor, binary sensor, text sensor, switch, number, button, light, cover | Done |
 | Adding entities after start | Done |
 | mDNS advertisement (`_esphomelib._tcp`) | Done |
-| Light, cover, climate and other entity types; logs, time, actions | Not implemented |
+| Climate, fan, select and other entity types; logs, time, actions | Not implemented |
 | Removing entities | Not implemented |
 
 The protocol core is tested on a desktop host against `aioesphomeapi`, the
@@ -118,8 +118,13 @@ complete project.
   shorter than the interval can be missed.
 - Switch, number and button callbacks run on the server thread. Keep them
   short. They may publish states and add entities.
-- A switch or number does not change state by itself when commanded: publish
-  the new state from the callback (or later) once the change is applied.
+- No entity changes state by itself when commanded: publish the new state
+  from the callback (or later) once the change is applied.
+- A light command carries only what Home Assistant asked to change (see the
+  `has_` flags). Transitions, flashes and effects are passed through for the
+  application to implement; the component does no fading itself.
+- Lights and covers have no "unknown" state in the protocol, so nothing is sent
+  for them until their first publish. Publish an initial state after starting.
 - Options (client slots, entity limit, stack size, mDNS, encryption support)
   are under "ESPHome native API" in menuconfig. Encryption support enables
   ChaCha20-Poly1305 in mbedtls and uses its PSA Crypto API.

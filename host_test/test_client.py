@@ -14,6 +14,8 @@ from pathlib import Path
 
 from aioesphomeapi import (
     APIClient,
+    CoverInfo,
+    LightInfo,
     BinarySensorInfo,
     ButtonInfo,
     EncryptionPlaintextAPIError,
@@ -29,7 +31,10 @@ from noise.connection import NoiseConnection
 PORT = 16053
 KEY = "QRTIErOb/fcE9Ukd/5qA3RGYMn0Y+p06U58SCtOXvPc="
 WRONG_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-INITIAL = ["Add Entities", "Front Door", "Level", "Never Published", "Offset", "Relay", "Status", "Temperature"]
+INITIAL = sorted(
+    ["Add Entities", "Blind", "Front Door", "Lamp", "Level", "Never Published", "Offset"]
+    + ["Plain Light", "Relay", "Status", "Temperature"]
+)
 BINARY = Path(__file__).parent / "build" / "host_test"
 
 
@@ -102,6 +107,14 @@ async def run(psk):
     assert level.unit_of_measurement == "%" and int(level.mode) == 2 and int(level.entity_category) == 1
     button = by_name["Add Entities"]
     assert isinstance(button, ButtonInfo) and button.device_class == "restart"
+    lamp = by_name["Lamp"]
+    assert isinstance(lamp, LightInfo) and lamp.icon == "mdi:lamp"
+    assert [int(m) for m in lamp.supported_color_modes] == [35, 11], lamp
+    assert lamp.effects == ["Rainbow", "Strobe"] and (lamp.min_mireds, lamp.max_mireds) == (153.0, 500.0)
+    assert [int(m) for m in by_name["Plain Light"].supported_color_modes] == [1]
+    blind = by_name["Blind"]
+    assert isinstance(blind, CoverInfo) and blind.device_class == "blind"
+    assert blind.supports_position and blind.supports_stop and not blind.supports_tilt
     status = by_name["Status"]
     assert isinstance(status, TextSensorInfo) and status.icon == "mdi:information"
     assert len({(type(e), e.key) for e in entities}) == len(entities)
@@ -115,7 +128,12 @@ async def run(psk):
         history.append(state)
 
     client.subscribe_states(on_state)
-    await wait_for(lambda: len(states) == 7, "initial states")  # the button has none
+    # The button has no state; the blind and the plain light have not published one.
+    await wait_for(lambda: len(states) == 8, "initial states")
+    await asyncio.sleep(0.1)
+    assert len(states) == 8, states
+    st = states[lamp.key]
+    assert st.state is True and st.brightness == 0.5 and st.red == 1.0 and int(st.color_mode) == 35, st
     assert math.isclose(states[level.key].state, 42.5)
     assert states[status.key].state == "héllo" and not states[status.key].missing_state
     assert states[by_name["Never Published"].key].missing_state
@@ -139,12 +157,34 @@ async def run(psk):
     await wait_for(lambda: math.isclose(states[level.key].state, 12.5), "number command")
     print("switch and number commands ok")
 
+    client.light_command(lamp.key, state=True, brightness=0.25, rgb=(0.0, 0.5, 1.0), effect="Rainbow")
+    await wait_for(lambda: states[lamp.key].effect == "Rainbow", "light command")
+    st = states[lamp.key]
+    assert st.state and st.brightness == 0.25 and (st.red, st.green, st.blue) == (0.0, 0.5, 1.0), st
+    client.light_command(lamp.key, color_mode=11, color_temperature=300.0, transition_length=1.5)
+    await wait_for(lambda: int(states[lamp.key].color_mode) == 11, "light colour mode")
+    st = states[lamp.key]
+    assert st.color_temperature == 300.0 and st.brightness == 0.25 and st.state, st
+    client.light_command(lamp.key, state=False)
+    await wait_for(lambda: states[lamp.key].state is False, "light off")
+
+    client.cover_command(blind.key, position=0.75)
+    await wait_for(lambda: blind.key in states, "cover state")
+    assert states[blind.key].position == 0.75 and int(states[blind.key].current_operation) == 1
+    client.cover_command(blind.key, stop=True)
+    await wait_for(lambda: int(states[blind.key].current_operation) == 0, "cover stop")
+    client.cover_command(blind.key, position=0.0)
+    await wait_for(lambda: states[blind.key].position == 0.0, "cover close")
+    assert int(states[blind.key].current_operation) == 2
+    print("light and cover commands ok")
+
     # A second client gets its own full set of states.
     second = APIClient("127.0.0.1", PORT, None, noise_psk=psk)
     await second.connect(login=True)
     second_states = {}
     second.subscribe_states(lambda st: second_states.__setitem__(st.key, st))
-    await wait_for(lambda: len(second_states) == 7, "second client states")
+    await wait_for(lambda: len(second_states) == 9, "second client states")
+    assert second_states[blind.key].position == 0.0 and second_states[lamp.key].state is False
     assert math.isclose(second_states[level.key].state, 12.5)
     await second.disconnect()
     print("second client ok")
@@ -162,7 +202,7 @@ async def run(psk):
     assert sorted(by_name) == sorted(INITIAL + ["Late Sensor", "Late Text"]), by_name
     again_states = {}
     again.subscribe_states(lambda st: again_states.__setitem__(st.key, st))
-    await wait_for(lambda: len(again_states) == 9, "states after adding entities")
+    await wait_for(lambda: len(again_states) == 11, "states after adding entities")
     assert math.isclose(again_states[by_name["Late Sensor"].key].state, 7.0)
     assert again_states[by_name["Late Text"].key].missing_state
     await again.disconnect()

@@ -39,6 +39,41 @@ static void on_restart(esphome_api_entity_t *button, void *ctx)
     esp_restart();
 }
 
+/*
+ * A light with no hardware behind it: it applies what was asked to a state
+ * struct and reports that. A real driver would set PWM duties or an LED strip
+ * here.
+ */
+static void on_light_command(esphome_api_entity_t *light, const esphome_api_light_command_t *cmd, void *ctx)
+{
+    static esphome_api_light_state_t state = { .brightness = 1.0f, .red = 1.0f, .green = 1.0f, .blue = 1.0f };
+    if (cmd->has_on) {
+        state.on = cmd->on;
+    }
+    if (cmd->has_brightness) {
+        state.brightness = cmd->brightness;
+    }
+    if (cmd->has_rgb) {
+        state.red = cmd->red;
+        state.green = cmd->green;
+        state.blue = cmd->blue;
+    }
+    ESP_LOGI(TAG, "light -> %s, brightness %.2f, rgb %.2f/%.2f/%.2f", state.on ? "ON" : "OFF", state.brightness,
+             state.red, state.green, state.blue);
+    esphome_api_light_publish(light, &state);
+}
+
+/* A cover that arrives instantly; a real one would report OPENING/CLOSING while it moves. */
+static void on_cover_command(esphome_api_entity_t *cover, const esphome_api_cover_command_t *cmd, void *ctx)
+{
+    static esphome_api_cover_state_t state;
+    if (cmd->has_position) {
+        state.position = cmd->position;
+    }
+    ESP_LOGI(TAG, "cover -> position %.2f%s", state.position, cmd->stop ? " (stop)" : "");
+    esphome_api_cover_publish(cover, &state);
+}
+
 /* Entities can be added while clients are connected; they reconnect to see them. */
 static void on_add_sensor(esphome_api_entity_t *button, void *ctx)
 {
@@ -107,6 +142,16 @@ void app_main(void)
         .name = "Reset Reason",
         .category = ESPHOME_API_CATEGORY_DIAGNOSTIC,
     });
+    esphome_api_entity_t *light = esphome_api_add_light(&(esphome_api_light_config_t){
+        .entity = { .name = "Demo Light" },
+        .color_modes = { ESPHOME_API_COLOR_MODE_RGB },
+        .on_command = on_light_command,
+    });
+    esphome_api_entity_t *cover = esphome_api_add_cover(&(esphome_api_cover_config_t){
+        .entity = { .name = "Demo Cover", .device_class = "shade" },
+        .supports_position = true,
+        .on_command = on_cover_command,
+    });
     esphome_api_add_button(&(esphome_api_button_config_t){
         .entity = { .name = "Restart", .device_class = "restart", .category = ESPHOME_API_CATEGORY_CONFIG },
         .on_press = on_restart,
@@ -122,6 +167,9 @@ void app_main(void)
     }
     esphome_api_switch_publish(relay, false);
     esphome_api_number_publish(interval, (float)s_interval_s);
+    esphome_api_light_publish(light, &(esphome_api_light_state_t){ .brightness = 1.0f, .red = 1.0f, .green = 1.0f,
+                                                                    .blue = 1.0f });
+    esphome_api_cover_publish(cover, &(esphome_api_cover_state_t){ .position = 0.0f });
     esphome_api_text_sensor_publish(reset_reason, esp_reset_reason() == ESP_RST_POWERON ? "power on" :
                                                   esp_reset_reason() == ESP_RST_SW ? "software" : "other");
 

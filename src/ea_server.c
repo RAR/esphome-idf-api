@@ -61,15 +61,21 @@ enum {
     MSG_DEVICE_INFO_RESPONSE = 10,
     MSG_LIST_ENTITIES_REQUEST = 11,
     MSG_LIST_ENTITIES_BINARY_SENSOR = 12,
+    MSG_LIST_ENTITIES_COVER = 13,
+    MSG_LIST_ENTITIES_LIGHT = 15,
     MSG_LIST_ENTITIES_SENSOR = 16,
     MSG_LIST_ENTITIES_SWITCH = 17,
     MSG_LIST_ENTITIES_TEXT_SENSOR = 18,
     MSG_LIST_ENTITIES_DONE = 19,
     MSG_SUBSCRIBE_STATES_REQUEST = 20,
     MSG_BINARY_SENSOR_STATE = 21,
+    MSG_COVER_STATE = 22,
+    MSG_LIGHT_STATE = 24,
     MSG_SENSOR_STATE = 25,
     MSG_SWITCH_STATE = 26,
     MSG_TEXT_SENSOR_STATE = 27,
+    MSG_COVER_COMMAND = 30,
+    MSG_LIGHT_COMMAND = 32,
     MSG_SWITCH_COMMAND = 33,
     MSG_LIST_ENTITIES_NUMBER = 49,
     MSG_NUMBER_STATE = 50,
@@ -80,7 +86,34 @@ enum {
     MSG_DEVICE_CAPABILITIES_RESPONSE = 150,
 };
 
-typedef enum { EA_SENSOR, EA_BINARY_SENSOR, EA_SWITCH, EA_NUMBER, EA_BUTTON, EA_TEXT_SENSOR } ea_entity_type_t;
+typedef enum {
+    EA_SENSOR,
+    EA_BINARY_SENSOR,
+    EA_SWITCH,
+    EA_NUMBER,
+    EA_BUTTON,
+    EA_TEXT_SENSOR,
+    EA_LIGHT,
+    EA_COVER,
+} ea_entity_type_t;
+
+/* Extra data of the larger entity types, allocated only for those. */
+typedef struct {
+    int color_modes[ESPHOME_API_LIGHT_MAX_COLOR_MODES];
+    char *effects[ESPHOME_API_LIGHT_MAX_EFFECTS];
+    float min_mireds;
+    float max_mireds;
+    /* Guarded by s_lock. state.effect points at effect. */
+    esphome_api_light_state_t state;
+    char effect[ESPHOME_API_LIGHT_EFFECT_LEN];
+} ea_light_t;
+
+typedef struct {
+    bool supports_position;
+    bool supports_tilt;
+    bool supports_stop;
+    esphome_api_cover_state_t state; /* guarded by s_lock */
+} ea_cover_t;
 
 /* Transport of a connection, chosen from the first byte the client sends. */
 typedef enum {
@@ -112,8 +145,12 @@ struct esphome_api_entity {
         esphome_api_switch_cb_t on_switch;
         esphome_api_number_cb_t on_number;
         esphome_api_button_cb_t on_press;
+        esphome_api_light_cb_t on_light;
+        esphome_api_cover_cb_t on_cover;
     } cb;
     void *ctx;
+    ea_light_t *light;
+    ea_cover_t *cover;
 
     /* Guarded by s_lock. */
     bool has_state;
@@ -408,6 +445,31 @@ static void encode_list_entity(ea_pb_writer_t *w, const esphome_api_entity_t *e,
         ea_pb_put_varint(w, 7, (uint64_t)e->category);
         ea_pb_put_string(w, 8, e->device_class);
         break;
+    case EA_LIGHT:
+        *type = MSG_LIST_ENTITIES_LIGHT;
+        for (size_t i = 0; i < ESPHOME_API_LIGHT_MAX_COLOR_MODES; i++) {
+            ea_pb_put_varint(w, 12, (uint64_t)e->light->color_modes[i]); /* zero entries are omitted */
+        }
+        ea_pb_put_float(w, 9, e->light->min_mireds);
+        ea_pb_put_float(w, 10, e->light->max_mireds);
+        for (size_t i = 0; i < ESPHOME_API_LIGHT_MAX_EFFECTS && e->light->effects[i]; i++) {
+            ea_pb_put_string(w, 11, e->light->effects[i]);
+        }
+        ea_pb_put_bool(w, 13, e->disabled_by_default);
+        ea_pb_put_string(w, 14, e->icon);
+        ea_pb_put_varint(w, 15, (uint64_t)e->category);
+        break;
+    case EA_COVER:
+        *type = MSG_LIST_ENTITIES_COVER;
+        ea_pb_put_bool(w, 5, e->assumed_state);
+        ea_pb_put_bool(w, 6, e->cover->supports_position);
+        ea_pb_put_bool(w, 7, e->cover->supports_tilt);
+        ea_pb_put_string(w, 8, e->device_class);
+        ea_pb_put_bool(w, 9, e->disabled_by_default);
+        ea_pb_put_string(w, 10, e->icon);
+        ea_pb_put_varint(w, 11, (uint64_t)e->category);
+        ea_pb_put_bool(w, 12, e->cover->supports_stop);
+        break;
     }
 }
 
@@ -441,6 +503,32 @@ static void encode_state(ea_pb_writer_t *w, const esphome_api_entity_t *e, uint3
         ea_pb_put_string(w, 2, e->has_state && e->text ? e->text : "");
         ea_pb_put_bool(w, 3, !e->has_state);
         break;
+    case EA_LIGHT: {
+        const esphome_api_light_state_t *st = &e->light->state;
+        *type = MSG_LIGHT_STATE;
+        ea_pb_put_bool(w, 2, st->on);
+        ea_pb_put_float(w, 3, st->brightness);
+        ea_pb_put_float(w, 4, st->red);
+        ea_pb_put_float(w, 5, st->green);
+        ea_pb_put_float(w, 6, st->blue);
+        ea_pb_put_float(w, 7, st->white);
+        ea_pb_put_float(w, 8, st->color_temperature);
+        ea_pb_put_string(w, 9, st->effect);
+        ea_pb_put_float(w, 10, st->color_brightness);
+        ea_pb_put_varint(w, 11, (uint64_t)st->color_mode);
+        ea_pb_put_float(w, 12, st->cold_white);
+        ea_pb_put_float(w, 13, st->warm_white);
+        break;
+    }
+    case EA_COVER: {
+        const esphome_api_cover_state_t *st = &e->cover->state;
+        *type = MSG_COVER_STATE;
+        ea_pb_put_varint(w, 2, st->position > 0.0f ? 0 : 1); /* legacy open/closed, for old clients */
+        ea_pb_put_float(w, 3, st->position);
+        ea_pb_put_float(w, 4, st->tilt);
+        ea_pb_put_varint(w, 5, (uint64_t)st->operation);
+        break;
+    }
     case EA_BUTTON:
         break;
     }
@@ -501,6 +589,118 @@ static void handle_device_info(ea_conn_t *c)
     conn_reply(c, MSG_DEVICE_INFO_RESPONSE, &w);
 }
 
+static esphome_api_entity_t *find_entity(ea_entity_type_t type, uint32_t key)
+{
+    esphome_api_entity_t *e = NULL;
+    pthread_mutex_lock(&s_lock);
+    for (size_t i = 0; i < s->entity_count; i++) {
+        if (s->entities[i]->type == type && s->entities[i]->key == key) {
+            e = s->entities[i];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&s_lock);
+    if (!e) {
+        EA_LOGW("command for unknown key 0x%08x", (unsigned)key);
+    }
+    return e;
+}
+
+static float field_float(const ea_pb_field_t *f)
+{
+    uint32_t bits = (uint32_t)f->value;
+    float value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static void handle_light_command(const uint8_t *data, size_t len)
+{
+    esphome_api_light_command_t cmd = { 0 };
+    uint32_t key = 0;
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        bool flag = f.wire == EA_WIRE_VARINT && f.value != 0;
+        float value = f.wire == EA_WIRE_FIXED32 ? field_float(&f) : 0.0f;
+        switch (f.number) {
+        case 1: key = (uint32_t)f.value; break;
+        case 2: cmd.has_on = flag; break;
+        case 3: cmd.on = flag; break;
+        case 4: cmd.has_brightness = flag; break;
+        case 5: cmd.brightness = value; break;
+        case 6: cmd.has_rgb = flag; break;
+        case 7: cmd.red = value; break;
+        case 8: cmd.green = value; break;
+        case 9: cmd.blue = value; break;
+        case 10: cmd.has_white = flag; break;
+        case 11: cmd.white = value; break;
+        case 12: cmd.has_color_temperature = flag; break;
+        case 13: cmd.color_temperature = value; break;
+        case 14: cmd.has_transition = flag; break;
+        case 15: cmd.transition_ms = (uint32_t)f.value; break;
+        case 16: cmd.has_flash = flag; break;
+        case 17: cmd.flash_ms = (uint32_t)f.value; break;
+        case 18: cmd.has_effect = flag; break;
+        case 19:
+            if (f.wire == EA_WIRE_LEN) {
+                size_t n = f.len < sizeof(cmd.effect) - 1 ? f.len : sizeof(cmd.effect) - 1;
+                memcpy(cmd.effect, f.data, n);
+            }
+            break;
+        case 20: cmd.has_color_brightness = flag; break;
+        case 21: cmd.color_brightness = value; break;
+        case 22: cmd.has_color_mode = flag; break;
+        case 23: cmd.color_mode = (esphome_api_color_mode_t)f.value; break;
+        case 24: cmd.has_cold_white = flag; break;
+        case 25: cmd.cold_white = value; break;
+        case 26: cmd.has_warm_white = flag; break;
+        case 27: cmd.warm_white = value; break;
+        default: break;
+        }
+    }
+    esphome_api_entity_t *e = find_entity(EA_LIGHT, key);
+    if (e && e->cb.on_light) {
+        e->cb.on_light(e, &cmd, e->ctx);
+    }
+}
+
+static void handle_cover_command(const uint8_t *data, size_t len)
+{
+    esphome_api_cover_command_t cmd = { 0 };
+    uint32_t key = 0;
+    bool has_legacy = false;
+    uint32_t legacy = 0;
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        bool flag = f.wire == EA_WIRE_VARINT && f.value != 0;
+        float value = f.wire == EA_WIRE_FIXED32 ? field_float(&f) : 0.0f;
+        switch (f.number) {
+        case 1: key = (uint32_t)f.value; break;
+        case 2: has_legacy = flag; break;
+        case 3: legacy = (uint32_t)f.value; break;
+        case 4: cmd.has_position = flag; break;
+        case 5: cmd.position = value; break;
+        case 6: cmd.has_tilt = flag; break;
+        case 7: cmd.tilt = value; break;
+        case 8: cmd.stop = flag; break;
+        default: break;
+        }
+    }
+    if (has_legacy) { /* old clients: 0 open, 1 close, 2 stop */
+        cmd.stop = legacy == 2;
+        cmd.has_position = legacy < 2;
+        cmd.position = legacy == 0 ? 1.0f : 0.0f;
+    }
+    esphome_api_entity_t *e = find_entity(EA_COVER, key);
+    if (e && e->cb.on_cover) {
+        e->cb.on_cover(e, &cmd, e->ctx);
+    }
+}
+
 /* Switch, number and button commands share a layout: key, then the value. */
 static void handle_command(ea_entity_type_t type, const uint8_t *data, size_t len)
 {
@@ -516,21 +716,11 @@ static void handle_command(ea_entity_type_t type, const uint8_t *data, size_t le
         } else if (f.number == 2 && f.wire == EA_WIRE_VARINT) {
             on = f.value != 0;
         } else if (f.number == 2 && f.wire == EA_WIRE_FIXED32) {
-            uint32_t bits = (uint32_t)f.value;
-            memcpy(&value, &bits, sizeof(value));
+            value = field_float(&f);
         }
     }
-    esphome_api_entity_t *e = NULL;
-    pthread_mutex_lock(&s_lock);
-    for (size_t i = 0; i < s->entity_count; i++) {
-        if (s->entities[i]->type == type && s->entities[i]->key == key) {
-            e = s->entities[i];
-            break;
-        }
-    }
-    pthread_mutex_unlock(&s_lock);
+    esphome_api_entity_t *e = find_entity(type, key);
     if (!e) {
-        EA_LOGW("command for unknown key 0x%08x", (unsigned)key);
         return;
     }
     /* s_lock is not held here, so callbacks may publish. */
@@ -609,6 +799,12 @@ static void handle_message(ea_conn_t *c, uint32_t type, const uint8_t *data, siz
         break;
     case MSG_BUTTON_COMMAND:
         handle_command(EA_BUTTON, data, len);
+        break;
+    case MSG_LIGHT_COMMAND:
+        handle_light_command(data, len);
+        break;
+    case MSG_COVER_COMMAND:
+        handle_cover_command(data, len);
         break;
     default:
         /* Log, time, service and other subscriptions are not implemented. */
@@ -862,6 +1058,10 @@ static void conn_service(ea_conn_t *c, int64_t now)
             if (!(e->dirty & bit)) {
                 continue;
             }
+            if (!e->has_state && (e->type == EA_LIGHT || e->type == EA_COVER)) {
+                e->dirty &= ~bit; /* these cannot say "no state yet", so say nothing */
+                continue;
+            }
             ea_pb_writer_init(&w, s->scratch, sizeof(s->scratch));
             encode_state(&w, e, &type);
             if (!conn_send_writer(c, type, &w)) {
@@ -1059,6 +1259,13 @@ static void entity_free(esphome_api_entity_t *e)
     free(e->icon);
     free(e->device_class);
     free(e->unit);
+    if (e->light) {
+        for (size_t i = 0; i < ESPHOME_API_LIGHT_MAX_EFFECTS; i++) {
+            free(e->light->effects[i]);
+        }
+    }
+    free(e->light);
+    free(e->cover);
     free(e);
 }
 
@@ -1179,6 +1386,58 @@ esphome_api_entity_t *esphome_api_add_text_sensor(const esphome_api_entity_confi
     return entity_register(entity_new(EA_TEXT_SENSOR, config, NULL));
 }
 
+esphome_api_entity_t *esphome_api_add_light(const esphome_api_light_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_LIGHT, &config->entity, NULL) : NULL;
+    if (!e) {
+        return NULL;
+    }
+    ea_light_t *l = e->light = calloc(1, sizeof(*l));
+    if (!l) {
+        entity_free(e);
+        return NULL;
+    }
+    for (size_t i = 0; i < ESPHOME_API_LIGHT_MAX_COLOR_MODES; i++) {
+        l->color_modes[i] = config->color_modes[i];
+    }
+    if (!l->color_modes[0]) {
+        l->color_modes[0] = ESPHOME_API_COLOR_MODE_ON_OFF;
+    }
+    for (size_t i = 0; i < ESPHOME_API_LIGHT_MAX_EFFECTS && config->effects[i]; i++) {
+        l->effects[i] = strdup(config->effects[i]);
+        if (!l->effects[i]) {
+            entity_free(e);
+            return NULL;
+        }
+    }
+    l->min_mireds = config->min_mireds;
+    l->max_mireds = config->max_mireds;
+    l->state.effect = l->effect;
+    e->cb.on_light = config->on_command;
+    e->ctx = config->ctx;
+    return entity_register(e);
+}
+
+esphome_api_entity_t *esphome_api_add_cover(const esphome_api_cover_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_COVER, &config->entity, NULL) : NULL;
+    if (!e) {
+        return NULL;
+    }
+    ea_cover_t *c = e->cover = calloc(1, sizeof(*c));
+    if (!c) {
+        entity_free(e);
+        return NULL;
+    }
+    c->supports_position = config->supports_position;
+    c->supports_tilt = config->supports_tilt;
+    c->supports_stop = config->supports_stop;
+    e->assumed_state = config->assumed_state;
+    e->cb.on_cover = config->on_command;
+    e->ctx = config->ctx;
+    return entity_register(e);
+}
+
 int esphome_api_start(void)
 {
     if (!s || s->listen_fd >= 0) {
@@ -1290,6 +1549,36 @@ void esphome_api_text_sensor_publish(esphome_api_entity_t *text_sensor, const ch
     e->dirty = UINT32_MAX;
     pthread_mutex_unlock(&s_lock);
     free(old);
+}
+
+void esphome_api_light_publish(esphome_api_entity_t *light, const esphome_api_light_state_t *state)
+{
+    if (!light || light->type != EA_LIGHT || !state) {
+        return;
+    }
+    ea_light_t *l = light->light;
+    pthread_mutex_lock(&s_lock);
+    l->state = *state;
+    snprintf(l->effect, sizeof(l->effect), "%s", state->effect ? state->effect : "");
+    l->state.effect = l->effect;
+    if (!l->state.color_mode) {
+        l->state.color_mode = (esphome_api_color_mode_t)l->color_modes[0];
+    }
+    light->has_state = true;
+    light->dirty = UINT32_MAX;
+    pthread_mutex_unlock(&s_lock);
+}
+
+void esphome_api_cover_publish(esphome_api_entity_t *cover, const esphome_api_cover_state_t *state)
+{
+    if (!cover || cover->type != EA_COVER || !state) {
+        return;
+    }
+    pthread_mutex_lock(&s_lock);
+    cover->cover->state = *state;
+    cover->has_state = true;
+    cover->dirty = UINT32_MAX;
+    pthread_mutex_unlock(&s_lock);
 }
 
 int esphome_api_client_count(void)
