@@ -1,0 +1,5 @@
+version: "0.5.0"
+description: Standalone ESPHome native API server, for exposing ESP-IDF projects to Home Assistant
+dependencies:
+  idf: ">=5.0"
+  espressif/mdns: "^1.2"
