@@ -2,7 +2,10 @@
 #include "ea_internal.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
+#include <time.h>
 
 #include "esp_err.h"
 #include "esp_mac.h"
@@ -88,4 +91,17 @@ void ea_platform_log_start(void)
         s_previous_vprintf = esp_log_set_vprintf(log_hook);
     }
 #endif
+}
+
+void ea_platform_set_clock(uint32_t epoch_seconds, const char *timezone)
+{
+    struct timeval tv = { .tv_sec = (time_t)epoch_seconds };
+    settimeofday(&tv, NULL);
+    if (*timezone) {
+        const char *current = getenv("TZ");
+        if (!current || strcmp(current, timezone) != 0) {
+            setenv("TZ", timezone, 1);
+            tzset();
+        }
+    }
 }

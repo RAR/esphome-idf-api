@@ -21,7 +21,10 @@
 #define CONFIG_ESPHOME_API_MAX_CLIENTS 3
 #endif
 #ifndef CONFIG_ESPHOME_API_MAX_ENTITIES
-#define CONFIG_ESPHOME_API_MAX_ENTITIES 32
+#define CONFIG_ESPHOME_API_MAX_ENTITIES 48
+#endif
+#ifndef CONFIG_ESPHOME_API_TIME_SYNC_INTERVAL
+#define CONFIG_ESPHOME_API_TIME_SYNC_INTERVAL 900
 #endif
 #ifndef CONFIG_ESPHOME_API_TASK_STACK_SIZE
 #define CONFIG_ESPHOME_API_TASK_STACK_SIZE 4096
@@ -65,6 +68,8 @@ typedef struct {
 /* Platform hooks: ea_platform_idf.c on ESP-IDF, ea_platform_host.c elsewhere. */
 void ea_platform_default_mac(char out[18]);
 int ea_platform_mdns_start(const ea_device_t *device);
+/* Sets the system clock, and the timezone (a POSIX TZ string) unless it is empty. */
+void ea_platform_set_clock(uint32_t epoch_seconds, const char *timezone);
 /* Starts feeding the platform's own log output to ea_log_capture(), if it has any. */
 void ea_platform_log_start(void);
 

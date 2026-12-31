@@ -5,6 +5,7 @@ library Home Assistant uses.
 """
 import asyncio
 import base64
+import json
 import math
 import socket
 import subprocess
@@ -13,6 +14,7 @@ import time
 from pathlib import Path
 
 from aioesphomeapi import (
+    UserService,
     APIClient,
     APIVersion,
     CameraInfo,
@@ -91,7 +93,7 @@ async def run(psk):
         assert expected, "server should announce the disconnect"
         stopped.set()
 
-    client = APIClient("127.0.0.1", PORT, None, noise_psk=psk)
+    client = APIClient("127.0.0.1", PORT, None, noise_psk=psk, timezone="Europe/Amsterdam")
     await client.connect(on_stop=on_stop, login=True)
 
     info = await client.device_info()
@@ -104,7 +106,8 @@ async def run(psk):
     print("device info ok:", info.name, info.esphome_version, f"API {client.api_version}")
 
     entities, services = await client.list_entities_services()
-    assert not services
+    actions = {a.name: a for a in services}
+    assert sorted(actions) == ["check", "echo_args", "get_clock", "set_level", "tidy"], actions
     by_name = {e.name: e for e in entities}
     assert sorted(by_name) == INITIAL, by_name
 
@@ -454,6 +457,54 @@ async def run(psk):
     await wait_for(lambda: math.isclose(states[level.key].state, 12.5), "number restored")
     print("logs ok")
 
+    # Actions: every argument type arrives, and the answer finds its caller.
+    echo = actions["echo_args"]
+    assert echo.description == "Returns its arguments" and int(echo.supports_response) == 1
+    assert [(a.name, int(a.type)) for a in echo.args] == [
+        ("flag", 0), ("count", 1), ("ratio", 2), ("label", 3),
+        ("flags", 4), ("counts", 5), ("ratios", 6), ("labels", 7),
+    ], echo.args
+    sent = {
+        "flag": True, "count": -123456, "ratio": 2.5, "label": "héllo",
+        "flags": [True, False, True], "counts": [1, -2, 2147483647, -2147483648],
+        "ratios": [0.5, -1.25], "labels": ["a", "", "long " * 20],
+    }
+    reply = await client.execute_service(echo, sent, return_response=True)
+    assert reply.success and not reply.error_message, reply
+    assert json.loads(reply.response_data) == {
+        "n": 8, "wants": 1, "b": 1, "i": -123456, "f": 2.5, "s": "héllo",
+        "bools": [1, 0, 1], "ints": sent["counts"], "floats": sent["ratios"], "strings": sent["labels"],
+    }, reply.response_data
+    empty = {"flag": False, "count": 0, "ratio": 0.0, "label": "", "flags": [], "counts": [], "ratios": [], "labels": []}
+    reply = await client.execute_service(echo, empty, return_response=False)
+    assert json.loads(reply.response_data) == {
+        "n": 8, "wants": 0, "b": 0, "i": 0, "f": 0, "s": "", "bools": [], "ints": [], "floats": [], "strings": [],
+    }, reply.response_data
+    check = actions["check"]
+    assert int(check.supports_response) == 100 and int(actions["tidy"].supports_response) == 0
+    reply = await client.execute_service(check, {"ok": True}, return_response=False)
+    assert reply.success and not reply.response_data, reply
+    reply = await client.execute_service(check, {"ok": False}, return_response=False)
+    assert not reply.success and reply.error_message == "not ok", reply
+    await client.execute_service(actions["set_level"], {"value": 33.5})
+    await wait_for(lambda: math.isclose(states[level.key].state, 33.5), "action without a response")
+    client.number_command(level.key, 12.5)
+    await wait_for(lambda: math.isclose(states[level.key].state, 12.5), "number restored after action")
+    # A call with too few arguments is refused, and so is one for no action.
+    short = UserService(name="echo_args", key=echo.key, args=echo.args[:3])
+    reply = await client.execute_service(short, sent, return_response=True)
+    assert not reply.success and reply.error_message == "wrong number of arguments", reply
+    reply = await client.execute_service(UserService(name="nope", key=1, args=[]), {}, return_response=True)
+    assert not reply.success and reply.error_message == "unknown action", reply
+    print("actions ok")
+
+    # The server asked for the time when this client connected.
+    reply = await client.execute_service(actions["get_clock"], {}, return_response=True)
+    clock = json.loads(reply.response_data)
+    assert abs(clock["epoch"] - time.time()) < 60, clock
+    assert clock["timezone"] == "CET-1CEST,M3.5.0,M10.5.0/3", clock
+    print("time ok:", clock["timezone"])
+
     # A second client gets its own full set of states.
     second = APIClient("127.0.0.1", PORT, None, noise_psk=psk)
     await second.connect(login=True)
@@ -485,8 +536,42 @@ async def run(psk):
     await wait_for(lambda: len(again_states) == 27, "states after adding entities")
     assert math.isclose(again_states[by_name["Late Sensor"].key].state, 7.0)
     assert again_states[by_name["Late Text"].key].missing_state
+
+    # An action removes "Late Text" and the action "check", and replaces
+    # "Late Sensor". Clients are asked to reconnect once more.
+    gone = asyncio.Event()
+
+    async def on_gone(expected):
+        assert expected, "server should announce the disconnect"
+        gone.set()
+
     await again.disconnect()
-    print("entities added at runtime ok")
+    again = APIClient("127.0.0.1", PORT, None, noise_psk=psk)
+    await again.connect(on_stop=on_gone, login=True)
+    entities, services = await again.list_entities_services()
+    again_states = {}
+    again.subscribe_states(lambda st: again_states.__setitem__(st.key, st))
+    await wait_for(lambda: len(again_states) == 27, "states before removing entities")
+    await again.execute_service(next(a for a in services if a.name == "tidy"), {})
+    await asyncio.wait_for(gone.wait(), 5)
+    last = APIClient("127.0.0.1", PORT, None, noise_psk=psk)
+    await last.connect(login=True)
+    entities, services = await last.list_entities_services()
+    by_name = {e.name: e for e in entities}
+    assert sorted(by_name) == sorted(INITIAL + ["Late Sensor"]), by_name
+    assert by_name["Late Sensor"].unit_of_measurement == "V", by_name["Late Sensor"]
+    assert sorted(a.name for a in services) == ["echo_args", "get_clock", "set_level", "tidy"], services
+    last_states = {}
+    last.subscribe_states(lambda st: last_states.__setitem__(st.key, st))
+    await wait_for(lambda: len(last_states) == 26, "states after removing entities")
+    await asyncio.sleep(0.3)
+    assert len(last_states) == 26 and set(last_states) <= {e.key for e in entities}, "state for a removed entity"
+    assert math.isclose(last_states[by_name["Late Sensor"].key].state, 9.0)
+    reply = await last.execute_service(UserService(name="check", key=check.key, args=check.args),
+                                       {"ok": True}, return_response=False)
+    assert not reply.success and reply.error_message == "unknown action", reply
+    await last.disconnect()
+    print("entities added and removed at runtime ok")
 
 
 def varint(value):
@@ -521,10 +606,13 @@ def recv_frame(sock):
             if not byte & 0x80:
                 return value
 
-    assert read(1) == b"\x00"
-    size = read_varint()
-    msg_type = read_varint()
-    return msg_type, read(size)
+    while True:
+        assert read(1) == b"\x00"
+        size = read_varint()
+        msg_type = read_varint()
+        payload = read(size)
+        if msg_type != 36:  # the server asks every client for the time; not what these tests are about
+            return msg_type, payload
 
 
 def is_closed(sock):
@@ -586,10 +674,12 @@ class RawNoise:
         return self.raw_frame(self.proto.encrypt(plain))
 
     def recv(self):
-        plain = self.proto.decrypt(self.recv_raw())
-        size = int.from_bytes(plain[2:4], "big")
-        assert len(plain) == 4 + size
-        return int.from_bytes(plain[:2], "big"), plain[4:]
+        while True:
+            plain = self.proto.decrypt(self.recv_raw())
+            size = int.from_bytes(plain[2:4], "big")
+            assert len(plain) == 4 + size
+            if plain[:2] != b"\x00\x24":  # skip the server's request for the time
+                return int.from_bytes(plain[:2], "big"), plain[4:]
 
 
 def raw_noise_tests():

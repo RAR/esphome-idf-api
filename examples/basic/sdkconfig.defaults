@@ -1,0 +1,2 @@
+# The example describes many entities from the main task.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144

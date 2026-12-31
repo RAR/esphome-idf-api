@@ -17,3 +17,10 @@ int ea_platform_mdns_start(const ea_device_t *device)
 void ea_platform_log_start(void)
 {
 }
+
+void ea_platform_set_clock(uint32_t epoch_seconds, const char *timezone)
+{
+    /* A test must not change the clock of the machine it runs on. */
+    (void)epoch_seconds;
+    (void)timezone;
+}

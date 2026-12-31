@@ -42,6 +42,7 @@
 #define EA_CAMERA_CHUNK (EA_MSG_MAX - 16) /* image bytes per message */
 #define EA_CAMERA_CHUNKS_PER_PASS 32
 #define EA_RELIST_DELAY_MS 500
+#define EA_TIME_SYNC_MS ((int64_t)CONFIG_ESPHOME_API_TIME_SYNC_INTERVAL * 1000)
 
 #define EA_KEEPALIVE_MS 60000       /* ping a client that has been silent this long */
 #define EA_CLIENT_TIMEOUT_MS 150000 /* drop a client that has been silent this long */
@@ -87,6 +88,11 @@ enum {
     MSG_FAN_COMMAND = 31,
     MSG_LIGHT_COMMAND = 32,
     MSG_SWITCH_COMMAND = 33,
+    MSG_GET_TIME_REQUEST = 36,
+    MSG_GET_TIME_RESPONSE = 37,
+    MSG_LIST_ENTITIES_SERVICES = 41,
+    MSG_EXECUTE_SERVICE_REQUEST = 42,
+    MSG_EXECUTE_SERVICE_RESPONSE = 131,
     MSG_LIST_ENTITIES_CAMERA = 43,
     MSG_CAMERA_IMAGE = 44,
     MSG_CAMERA_IMAGE_REQUEST = 45,
@@ -165,6 +171,7 @@ typedef enum {
     EA_WATER_HEATER,
     EA_MEDIA_PLAYER,
     EA_CAMERA,
+    EA_ACTION, /* not an entity to clients, but listed, found and removed like one */
 } ea_entity_type_t;
 
 /* Extra data of the larger entity types, allocated only for those. */
@@ -310,8 +317,11 @@ struct esphome_api_entity {
     bool supports_duration; /* sirens */
     bool supports_volume;
     uint32_t features; /* alarm panels, water heaters and media players */
-    char *pattern;    /* texts: pattern; locks: code format */
+    char *pattern;    /* texts: pattern; locks: code format; actions: description */
+    uint8_t arg_count; /* actions; the names are in options */
+    uint8_t arg_types[ESPHOME_API_ACTION_MAX_ARGS];
     union {
+        esphome_api_action_cb_t on_action;
         esphome_api_switch_cb_t on_switch;
         esphome_api_number_cb_t on_number;
         esphome_api_button_cb_t on_press;
@@ -345,6 +355,7 @@ struct esphome_api_entity {
     char **options;
 
     /* Guarded by s_lock. */
+    bool removed; /* gone for clients; freed by the server thread once they are told */
     bool has_state;
     float value; /* sensors and numbers; media player volume */
     bool on;     /* binary sensors, switches and sirens; media player mute */
@@ -367,6 +378,7 @@ typedef struct {
     size_t list_index;
     size_t known;      /* entities this client has been told about; states are sent for these only */
     int log_level;     /* most verbose log level this client wants; 0 for none */
+    int64_t time_at;   /* when to ask this client for the time; 0 for never */
     int64_t cam_single_until; /* wants one camera image until then; 0 when not */
     int64_t cam_stream_until; /* wants camera images until then */
     ea_frame_t *cam_frame;    /* image being sent, holding a reference */
@@ -396,6 +408,17 @@ typedef struct {
     int64_t relist_at; /* when to make clients reconnect for a changed entity list; 0 if not pending */
     bool camera_wanted;
     int client_count;
+
+    bool sync_clock;
+    esphome_api_clock_cb_t on_clock;
+    void *clock_ctx;
+
+    /* The action call whose callback is running, for esphome_api_action_respond(). */
+    ea_conn_t *call_conn;
+    esphome_api_entity_t *call_action;
+    uint32_t call_id;
+    bool call_responded;
+    pthread_t call_thread;
 
     int listen_fd;
     ea_conn_t conns[CONFIG_ESPHOME_API_MAX_CLIENTS];
@@ -738,6 +761,22 @@ static void put_strings(ea_pb_writer_t *w, uint32_t field, char *const *list, si
 
 static void encode_list_entity(ea_pb_writer_t *w, const esphome_api_entity_t *e, uint32_t *type)
 {
+    if (e->type == EA_ACTION) {
+        *type = MSG_LIST_ENTITIES_SERVICES;
+        ea_pb_put_string(w, 1, e->object_id);
+        ea_pb_put_fixed32(w, 2, e->key);
+        for (size_t i = 0; i < e->arg_count; i++) {
+            uint8_t buf[64];
+            ea_pb_writer_t sub;
+            ea_pb_writer_init(&sub, buf, sizeof(buf));
+            ea_pb_put_string(&sub, 1, e->options[i]);
+            ea_pb_put_varint(&sub, 2, e->arg_types[i]);
+            ea_pb_put_bytes(w, 3, sub.buf, sub.len);
+        }
+        ea_pb_put_varint(w, 4, e->features);
+        ea_pb_put_string(w, 5, e->pattern);
+        return;
+    }
     ea_pb_put_string(w, 1, e->object_id);
     ea_pb_put_fixed32(w, 2, e->key);
     ea_pb_put_string(w, 3, e->name);
@@ -953,6 +992,8 @@ static void encode_list_entity(ea_pb_writer_t *w, const esphome_api_entity_t *e,
         ea_pb_put_string(w, 6, e->icon);
         ea_pb_put_varint(w, 7, (uint64_t)e->category);
         break;
+    case EA_ACTION:
+        break; /* handled above */
     case EA_EVENT:
         *type = MSG_LIST_ENTITIES_EVENT;
         ea_pb_put_string(w, 5, e->icon);
@@ -1127,6 +1168,7 @@ static void encode_state(ea_pb_writer_t *w, const esphome_api_entity_t *e, uint3
         break;
     case EA_BUTTON:
     case EA_CAMERA:
+    case EA_ACTION:
         break;
     }
 }
@@ -1159,6 +1201,7 @@ static void handle_hello(ea_conn_t *c, const uint8_t *data, size_t len)
 
     if (c->fd >= 0 && !c->hello) {
         c->hello = true;
+        c->time_at = now_ms(); /* ask straight away, if the time is wanted at all */
         pthread_mutex_lock(&s_lock);
         s->client_count++;
         pthread_mutex_unlock(&s_lock);
@@ -1191,7 +1234,7 @@ static esphome_api_entity_t *find_entity(ea_entity_type_t type, uint32_t key)
     esphome_api_entity_t *e = NULL;
     pthread_mutex_lock(&s_lock);
     for (size_t i = 0; i < s->entity_count; i++) {
-        if (s->entities[i]->type == type && s->entities[i]->key == key) {
+        if (s->entities[i]->type == type && s->entities[i]->key == key && !s->entities[i]->removed) {
             e = s->entities[i];
             break;
         }
@@ -1510,7 +1553,10 @@ static void handle_camera_request(ea_conn_t *c, const uint8_t *data, size_t len)
     size_t count = entity_count();
     for (size_t i = 0; i < count; i++) {
         esphome_api_entity_t *e = s->entities[i];
-        if (e->type == EA_CAMERA && e->cb.on_camera) {
+        pthread_mutex_lock(&s_lock);
+        bool removed = e->removed;
+        pthread_mutex_unlock(&s_lock);
+        if (e->type == EA_CAMERA && e->cb.on_camera && !removed) {
             e->cb.on_camera(e, stream, e->ctx);
         }
     }
@@ -1734,6 +1780,257 @@ static void handle_command(ea_entity_type_t type, const uint8_t *data, size_t le
     }
 }
 
+/* ---------------------------------------------------------------- actions */
+
+static void action_reply(ea_conn_t *c, uint32_t call_id, bool success, const char *error, const char *json)
+{
+    if (!call_id) {
+        return; /* the caller is not waiting */
+    }
+    size_t json_len = json ? strlen(json) : 0;
+    if (json_len > EA_MSG_MAX - 64) {
+        EA_LOGE("action response of %u bytes is too large", (unsigned)json_len);
+        success = false;
+        error = "response too large";
+        json_len = 0;
+    }
+    ea_pb_writer_t w;
+    ea_pb_writer_init(&w, s->scratch, sizeof(s->scratch));
+    ea_pb_put_varint(&w, 1, call_id);
+    ea_pb_put_bool(&w, 2, success);
+    if (!success) {
+        char message[128];
+        snprintf(message, sizeof(message), "%s", error && *error ? error : "action failed");
+        ea_pb_put_string(&w, 3, message);
+    }
+    if (json_len) {
+        ea_pb_put_bytes(&w, 4, json, json_len);
+    }
+    conn_reply(c, MSG_EXECUTE_SERVICE_RESPONSE, &w);
+}
+
+void esphome_api_action_respond(esphome_api_entity_t *action, bool success, const char *error_message,
+                                const char *json)
+{
+    if (!s || !action || !s->call_conn || s->call_action != action || !pthread_equal(pthread_self(), s->call_thread)) {
+        EA_LOGW("esphome_api_action_respond() outside the action's callback, ignored");
+        return;
+    }
+    if (s->call_responded) {
+        return;
+    }
+    s->call_responded = true;
+    action_reply(s->call_conn, s->call_id, success, error_message, json);
+}
+
+typedef struct {
+    uint8_t *base;
+    size_t used;
+    size_t size;
+} ea_arena_t;
+
+static void *arena_alloc(ea_arena_t *a, size_t size, size_t align)
+{
+    size_t start = (a->used + align - 1) & ~(align - 1);
+    if (start > a->size || size > a->size - start) {
+        return NULL;
+    }
+    a->used = start + size;
+    return a->base + start;
+}
+
+static int32_t zigzag32(uint64_t value)
+{
+    uint32_t v = (uint32_t)value;
+    return (int32_t)((v >> 1) ^ (0u - (v & 1)));
+}
+
+/* Decodes one ExecuteServiceArgument as the type the action declared. */
+static bool action_decode_arg(ea_arena_t *a, int type, const uint8_t *data, size_t len,
+                              esphome_api_action_value_t *out)
+{
+    static const uint8_t array_field[] = { 0, 0, 0, 0, 6, 7, 8, 9 };
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    out->type = (esphome_api_arg_type_t)type;
+    out->s = "";
+
+    uint32_t field = array_field[type];
+    uint8_t wire = type == ESPHOME_API_ARG_FLOAT_ARRAY ? EA_WIRE_FIXED32
+                   : type == ESPHOME_API_ARG_STRING_ARRAY ? EA_WIRE_LEN : EA_WIRE_VARINT;
+    void *array = NULL;
+    if (field) {
+        size_t count = 0;
+        ea_pb_reader_init(&r, data, len);
+        while (ea_pb_next(&r, &f)) {
+            count += f.number == field && f.wire == wire;
+        }
+        size_t item = type == ESPHOME_API_ARG_BOOL_ARRAY ? sizeof(bool)
+                      : type == ESPHOME_API_ARG_STRING_ARRAY ? sizeof(char *) : 4;
+        if (count) {
+            array = arena_alloc(a, count * item, type == ESPHOME_API_ARG_STRING_ARRAY ? sizeof(char *) : item);
+            if (!array) {
+                return false;
+            }
+        }
+        out->count = count;
+    }
+
+    size_t n = 0;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        if (field) {
+            if (f.number != field || f.wire != wire) {
+                continue;
+            }
+            if (type == ESPHOME_API_ARG_BOOL_ARRAY) {
+                ((bool *)array)[n++] = f.value != 0;
+            } else if (type == ESPHOME_API_ARG_INT_ARRAY) {
+                ((int32_t *)array)[n++] = zigzag32(f.value);
+            } else if (type == ESPHOME_API_ARG_FLOAT_ARRAY) {
+                ((float *)array)[n++] = field_float(&f);
+            }
+        }
+        if (f.wire == EA_WIRE_LEN && ((type == ESPHOME_API_ARG_STRING && f.number == 4) || (field == 9 && f.number == 9))) {
+            char *text = arena_alloc(a, f.len + 1, 1);
+            if (!text) {
+                return false;
+            }
+            memcpy(text, f.data, f.len);
+            text[f.len] = '\0';
+            if (field) {
+                ((const char **)array)[n++] = text;
+            } else {
+                out->s = text;
+            }
+        } else if (type == ESPHOME_API_ARG_BOOL && f.number == 1 && f.wire == EA_WIRE_VARINT) {
+            out->b = f.value != 0;
+        } else if (type == ESPHOME_API_ARG_INT && f.number == 5 && f.wire == EA_WIRE_VARINT) {
+            out->i = zigzag32(f.value);
+        } else if (type == ESPHOME_API_ARG_INT && f.number == 2 && f.wire == EA_WIRE_VARINT) {
+            out->i = (int32_t)(uint32_t)f.value; /* clients older than API 1.3 */
+        } else if (type == ESPHOME_API_ARG_FLOAT && f.number == 3 && f.wire == EA_WIRE_FIXED32) {
+            out->f = field_float(&f);
+        }
+    }
+    switch (type) {
+    case ESPHOME_API_ARG_BOOL_ARRAY:
+        out->bools = array;
+        break;
+    case ESPHOME_API_ARG_INT_ARRAY:
+        out->ints = array;
+        break;
+    case ESPHOME_API_ARG_FLOAT_ARRAY:
+        out->floats = array;
+        break;
+    case ESPHOME_API_ARG_STRING_ARRAY:
+        out->strings = array;
+        break;
+    default:
+        break;
+    }
+    return true;
+}
+
+static void handle_execute_service(ea_conn_t *c, const uint8_t *data, size_t len)
+{
+    uint32_t key = 0;
+    uint32_t call_id = 0;
+    bool wants_response = false;
+    size_t sent = 0;
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        if (f.number == 1 && f.wire == EA_WIRE_FIXED32) {
+            key = (uint32_t)f.value;
+        } else if (f.number == 2 && f.wire == EA_WIRE_LEN) {
+            sent++;
+        } else if (f.number == 3 && f.wire == EA_WIRE_VARINT) {
+            call_id = (uint32_t)f.value;
+        } else if (f.number == 4 && f.wire == EA_WIRE_VARINT) {
+            wants_response = f.value != 0;
+        }
+    }
+    esphome_api_entity_t *e = find_entity(EA_ACTION, key);
+    if (!e) {
+        action_reply(c, call_id, false, "unknown action", NULL);
+        return;
+    }
+    if (sent != e->arg_count) {
+        EA_LOGW("action \"%s\" takes %u arguments, got %u", e->object_id, (unsigned)e->arg_count, (unsigned)sent);
+        action_reply(c, call_id, false, "wrong number of arguments", NULL);
+        return;
+    }
+
+    /*
+     * The values and what they point to live in one block for the length of
+     * the call. Nothing decodes to more than eight times its size on the wire.
+     */
+    size_t values_size = ESPHOME_API_ACTION_MAX_ARGS * sizeof(esphome_api_action_value_t);
+    ea_arena_t arena = { .size = values_size + 8 * len + 64 };
+    arena.base = calloc(1, arena.size);
+    esphome_api_action_value_t *values = arena.base ? arena_alloc(&arena, values_size, 1) : NULL;
+    bool ok = values != NULL;
+    size_t n = 0;
+    ea_pb_reader_init(&r, data, len);
+    while (ok && ea_pb_next(&r, &f)) {
+        if (f.number == 2 && f.wire == EA_WIRE_LEN) {
+            ok = action_decode_arg(&arena, e->arg_types[n], f.data, f.len, &values[n]);
+            n++;
+        }
+    }
+    if (!ok) {
+        EA_LOGE("out of memory for the arguments of action \"%s\"", e->object_id);
+        action_reply(c, call_id, false, "out of memory", NULL);
+        free(arena.base);
+        return;
+    }
+
+    s->call_conn = c;
+    s->call_action = e;
+    s->call_id = call_id;
+    s->call_responded = false;
+    s->call_thread = pthread_self();
+    if (e->cb.on_action) {
+        esphome_api_action_call_t call = { .args = values, .arg_count = n, .wants_response = wants_response };
+        e->cb.on_action(e, &call, e->ctx);
+    }
+    s->call_conn = NULL;
+    if (!s->call_responded && c->fd >= 0) {
+        action_reply(c, call_id, true, NULL, NULL);
+    }
+    free(arena.base);
+}
+
+/* ------------------------------------------------------------------- time */
+
+static void handle_time_response(const uint8_t *data, size_t len)
+{
+    uint32_t epoch = 0;
+    char timezone[64] = "";
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        if (f.number == 1 && f.wire == EA_WIRE_FIXED32) {
+            epoch = (uint32_t)f.value;
+        } else if (f.number == 2 && f.wire == EA_WIRE_LEN && f.len < sizeof(timezone)) {
+            memcpy(timezone, f.data, f.len);
+            timezone[f.len] = '\0';
+        }
+    }
+    if (!epoch) {
+        return;
+    }
+    if (s->sync_clock) {
+        ea_platform_set_clock(epoch, timezone);
+    }
+    if (s->on_clock) {
+        s->on_clock(epoch, timezone, s->clock_ctx);
+    }
+}
+
 static void handle_message(ea_conn_t *c, uint32_t type, const uint8_t *data, size_t len)
 {
     switch (type) {
@@ -1783,7 +2080,8 @@ static void handle_message(ea_conn_t *c, uint32_t type, const uint8_t *data, siz
         for (size_t i = 0; i < s->entity_count; i++) {
             if (s->entities[i]->type == EA_EVENT) {
                 s->entities[i]->dirty &= ~bit; /* an event fired before this client came is not for it */
-            } else if (s->entities[i]->type != EA_BUTTON && s->entities[i]->type != EA_CAMERA) {
+            } else if (s->entities[i]->type != EA_BUTTON && s->entities[i]->type != EA_CAMERA &&
+                       s->entities[i]->type != EA_ACTION) {
                 s->entities[i]->dirty |= bit;
             }
         }
@@ -1868,8 +2166,14 @@ static void handle_message(ea_conn_t *c, uint32_t type, const uint8_t *data, siz
         log_level_update();
         break;
     }
+    case MSG_EXECUTE_SERVICE_REQUEST:
+        handle_execute_service(c, data, len);
+        break;
+    case MSG_GET_TIME_RESPONSE:
+        handle_time_response(data, len);
+        break;
     default:
-        /* Log, time, service and other subscriptions are not implemented. */
+        /* Home Assistant state and service subscriptions and the rest are not implemented. */
         break;
     }
 }
@@ -2103,7 +2407,7 @@ static void conn_service_camera(ea_conn_t *c, int64_t now)
         pthread_mutex_lock(&s_lock);
         for (size_t i = 0; i < c->known; i++) {
             esphome_api_entity_t *e = s->entities[i];
-            if (e->type == EA_CAMERA && e->frame && (e->dirty & bit)) {
+            if (e->type == EA_CAMERA && e->frame && (e->dirty & bit) && !e->removed) {
                 e->dirty &= ~bit;
                 e->frame->refs++;
                 c->cam_frame = e->frame;
@@ -2225,8 +2529,15 @@ static void conn_service(ea_conn_t *c, int64_t now)
     if (c->listing) {
         size_t count = entity_count();
         while (c->list_index < count && conn_tx_free(c) >= EA_MSG_MAX + EA_FRAME_OVERHEAD) {
+            const esphome_api_entity_t *e = s->entities[c->list_index++];
+            pthread_mutex_lock(&s_lock);
+            bool removed = e->removed;
+            pthread_mutex_unlock(&s_lock);
+            if (removed) {
+                continue;
+            }
             ea_pb_writer_init(&w, s->scratch, sizeof(s->scratch));
-            encode_list_entity(&w, s->entities[c->list_index++], &type);
+            encode_list_entity(&w, e, &type);
             conn_send_writer(c, type, &w);
         }
         if (c->list_index >= count && conn_send(c, MSG_LIST_ENTITIES_DONE, NULL, 0)) {
@@ -2244,6 +2555,10 @@ static void conn_service(ea_conn_t *c, int64_t now)
             if (!(e->dirty & bit) || e->type == EA_CAMERA) {
                 continue;
             }
+            if (e->removed) {
+                e->dirty &= ~bit;
+                continue;
+            }
             if (!e->has_state && (e->type == EA_LIGHT || e->type == EA_COVER || e->type == EA_FAN ||
                                   e->type == EA_VALVE || e->type == EA_SIREN || e->type == EA_ALARM)) {
                 e->dirty &= ~bit; /* these cannot say "no state yet", so say nothing */
@@ -2257,6 +2572,11 @@ static void conn_service(ea_conn_t *c, int64_t now)
             e->dirty &= ~bit;
         }
         pthread_mutex_unlock(&s_lock);
+    }
+
+    if (c->time_at && now >= c->time_at && c->hello && !c->closing && (s->sync_clock || s->on_clock) &&
+        conn_send(c, MSG_GET_TIME_REQUEST, NULL, 0)) {
+        c->time_at = EA_TIME_SYNC_MS ? now + EA_TIME_SYNC_MS : 0;
     }
 
     conn_service_camera(c, now);
@@ -2311,6 +2631,28 @@ static void accept_client(void)
     memset(c, 0, sizeof(*c));
     c->fd = fd;
     c->last_rx_ms = c->last_tx_progress_ms = now_ms();
+}
+
+static void entity_free(esphome_api_entity_t *e);
+
+/*
+ * Frees the removed entities and closes the gaps they leave. Caller holds
+ * s_lock, and no connection may be relying on positions in the table.
+ */
+static void entities_compact(void)
+{
+    size_t kept = 0;
+    for (size_t i = 0; i < s->entity_count; i++) {
+        esphome_api_entity_t *e = s->entities[i];
+        if (e->removed) {
+            frame_unref(e->frame); /* a connection may still be sending it */
+            e->frame = NULL;
+            entity_free(e);
+        } else {
+            s->entities[kept++] = e;
+        }
+    }
+    s->entity_count = kept;
 }
 
 static void *server_thread(void *arg)
@@ -2378,7 +2720,15 @@ static void *server_thread(void *arg)
                     conn_send(c, MSG_DISCONNECT_REQUEST, NULL, 0);
                     c->closing = true;
                 }
+                /* Positions in the entity table are about to change. */
+                c->listing = false;
+                c->subscribed = false;
+                c->list_index = 0;
+                c->known = 0;
             }
+            pthread_mutex_lock(&s_lock);
+            entities_compact();
+            pthread_mutex_unlock(&s_lock);
         }
     }
     return NULL;
@@ -2434,6 +2784,9 @@ int esphome_api_init(const esphome_api_config_t *config)
         !d->project_version || !d->suggested_area || !d->esphome_version) {
         return -1; /* out of memory this early is fatal for the caller anyway */
     }
+    st->sync_clock = config->sync_clock;
+    st->on_clock = config->on_clock;
+    st->clock_ctx = config->clock_ctx;
     st->listen_fd = -1;
     for (size_t i = 0; i < CONFIG_ESPHOME_API_MAX_CLIENTS; i++) {
         st->conns[i].fd = -1;
@@ -2521,7 +2874,7 @@ static esphome_api_entity_t *entity_register(esphome_api_entity_t *e)
     bool full = false;
     pthread_mutex_lock(&s_lock);
     for (size_t i = 0; i < s->entity_count && !clash; i++) {
-        if (s->entities[i]->type == e->type && s->entities[i]->key == e->key) {
+        if (s->entities[i]->type == e->type && s->entities[i]->key == e->key && !s->entities[i]->removed) {
             clash = s->entities[i]->name;
         }
     }
@@ -2564,6 +2917,53 @@ static bool copy_strings(char **dst, const char *const *src, size_t max, size_t 
         }
     }
     return true;
+}
+
+void esphome_api_remove(esphome_api_entity_t *entity)
+{
+    if (!s || !entity) {
+        return;
+    }
+    pthread_mutex_lock(&s_lock);
+    if (!entity->removed) {
+        entity->removed = true;
+        if (s->started) {
+            s->relist_at = now_ms() + EA_RELIST_DELAY_MS;
+        } else {
+            entities_compact(); /* no server thread yet, so nothing else can be using it */
+        }
+    }
+    pthread_mutex_unlock(&s_lock);
+}
+
+esphome_api_entity_t *esphome_api_add_action(const esphome_api_action_config_t *config)
+{
+    esphome_api_entity_t *e =
+        config ? entity_new(EA_ACTION, &(esphome_api_entity_config_t){ .name = config->name }, NULL) : NULL;
+    if (!e) {
+        return NULL;
+    }
+    const char *names[ESPHOME_API_ACTION_MAX_ARGS + 1] = { NULL };
+    for (size_t i = 0; i < ESPHOME_API_ACTION_MAX_ARGS && config->args[i].name; i++) {
+        if ((unsigned)config->args[i].type > ESPHOME_API_ARG_STRING_ARRAY) {
+            EA_LOGE("action \"%s\": argument \"%s\" has an unknown type", e->name, config->args[i].name);
+            entity_free(e);
+            return NULL;
+        }
+        names[i] = config->args[i].name;
+        e->arg_types[i] = (uint8_t)config->args[i].type;
+        e->arg_count++;
+    }
+    e->options = calloc(ESPHOME_API_SELECT_MAX_OPTIONS, sizeof(char *));
+    e->pattern = dup_or_empty(config->description);
+    if (!e->options || !e->pattern || !copy_strings(e->options, names, ESPHOME_API_ACTION_MAX_ARGS, 48)) {
+        entity_free(e);
+        return NULL;
+    }
+    e->features = (uint32_t)config->response;
+    e->cb.on_action = config->on_call;
+    e->ctx = config->ctx;
+    return entity_register(e);
 }
 
 esphome_api_entity_t *esphome_api_add_sensor(const esphome_api_sensor_config_t *config)

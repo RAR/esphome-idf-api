@@ -44,6 +44,13 @@ typedef enum {
     ESPHOME_API_STATE_CLASS_MEASUREMENT_ANGLE = 4,
 } esphome_api_state_class_t;
 
+/**
+ * Called with the time a client reported: seconds since 1970 UTC, and the
+ * client's timezone as a POSIX TZ string ("" when it did not send one). Runs
+ * on the server thread.
+ */
+typedef void (*esphome_api_clock_cb_t)(uint32_t epoch_seconds, const char *timezone, void *ctx);
+
 /** Device identity. Every string is copied; NULL means "not set". */
 typedef struct {
     const char *name;            /**< Required. Hostname-style node name, at most 31 characters. */
@@ -62,6 +69,19 @@ typedef struct {
      * are accepted. NULL means plaintext only.
      */
     const char *encryption_key;
+    /**
+     * Time from the clients (Home Assistant answers with its own clock). With
+     * either field set, each client is asked for the time when it connects and
+     * then every ESPHOME_API_TIME_SYNC_INTERVAL seconds.
+     *
+     * sync_clock sets the system clock, and the TZ environment variable when
+     * the client sent a timezone, so localtime() gives the time of the Home
+     * Assistant installation. Leave it off and use on_clock when the firmware
+     * manages its own timezone. Host builds never touch the system clock.
+     */
+    bool sync_clock;
+    esphome_api_clock_cb_t on_clock; /**< Optional. Called after the clock is set, when sync_clock is on. */
+    void *clock_ctx;
 } esphome_api_config_t;
 
 /** Fields shared by every entity type. Only name is required. */
@@ -818,13 +838,84 @@ typedef struct {
     void *ctx;
 } esphome_api_camera_config_t;
 
+#define ESPHOME_API_ACTION_MAX_ARGS 8
+
+/** Argument types of an action. */
+typedef enum {
+    ESPHOME_API_ARG_BOOL = 0,
+    ESPHOME_API_ARG_INT = 1,
+    ESPHOME_API_ARG_FLOAT = 2,
+    ESPHOME_API_ARG_STRING = 3,
+    ESPHOME_API_ARG_BOOL_ARRAY = 4,
+    ESPHOME_API_ARG_INT_ARRAY = 5,
+    ESPHOME_API_ARG_FLOAT_ARRAY = 6,
+    ESPHOME_API_ARG_STRING_ARRAY = 7,
+} esphome_api_arg_type_t;
+
+typedef struct {
+    const char *name; /**< As Home Assistant shows it: lower case, digits and underscores. At most 47 bytes. */
+    esphome_api_arg_type_t type;
+} esphome_api_action_arg_t;
+
+/** One argument of a call. Only the fields of its type are set. */
+typedef struct {
+    esphome_api_arg_type_t type;
+    bool b;        /**< ESPHOME_API_ARG_BOOL */
+    int32_t i;     /**< ESPHOME_API_ARG_INT */
+    float f;       /**< ESPHOME_API_ARG_FLOAT */
+    const char *s; /**< ESPHOME_API_ARG_STRING; never NULL for that type */
+    size_t count;  /**< Number of elements, for the array types. */
+    const bool *bools;
+    const int32_t *ints;
+    const float *floats;
+    const char *const *strings;
+} esphome_api_action_value_t;
+
+/** What the caller gets back from an action. */
+typedef enum {
+    ESPHOME_API_RESPONSE_NONE = 0,     /**< Nothing; the caller does not wait. */
+    ESPHOME_API_RESPONSE_OPTIONAL = 1, /**< Data when the caller asks for it. */
+    ESPHOME_API_RESPONSE_ONLY = 2,     /**< Always data. */
+    ESPHOME_API_RESPONSE_STATUS = 100, /**< Success or an error message, no data. */
+} esphome_api_action_response_t;
+
+/** A call of an action. Everything in it is valid only during the callback. */
+typedef struct {
+    const esphome_api_action_value_t *args; /**< In the order the action declared them. */
+    size_t arg_count;
+    bool wants_response; /**< The caller asked for response data. */
+} esphome_api_action_call_t;
+
+/**
+ * Called on the server thread when a client runs the action. For an action
+ * with a response, call esphome_api_action_respond() before returning; when
+ * the callback does not, the caller is told the action succeeded.
+ */
+typedef void (*esphome_api_action_cb_t)(esphome_api_entity_t *action, const esphome_api_action_call_t *call,
+                                        void *ctx);
+
+/**
+ * An action that Home Assistant can call, where it appears as
+ * `esphome.<device name>_<action name>` (what ESPHome's YAML calls
+ * `api: actions:`). The name is lower-cased and anything but letters and
+ * digits becomes an underscore.
+ */
+typedef struct {
+    const char *name;        /**< Required. */
+    const char *description; /**< Optional; shown in Home Assistant's action picker. */
+    esphome_api_action_arg_t args[ESPHOME_API_ACTION_MAX_ARGS]; /**< NULL name after the last one. */
+    esphome_api_action_response_t response;
+    esphome_api_action_cb_t on_call;
+    void *ctx;
+} esphome_api_action_config_t;
+
 /** Sets the device identity. Call once, before anything else. Returns 0 or -1. */
 int esphome_api_init(const esphome_api_config_t *config);
 
 /**
  * Entity registration. Call after esphome_api_init(), from any thread.
  * Returns NULL on failure (not initialised, table full, or a name that
- * clashes with another entity of the same type). Entities cannot be removed.
+ * clashes with another entity of the same type).
  *
  * The protocol has no way to announce a new entity to a connected client, so
  * adding one after esphome_api_start() makes the server ask its clients to
@@ -855,6 +946,18 @@ esphome_api_entity_t *esphome_api_add_update(const esphome_api_update_config_t *
 esphome_api_entity_t *esphome_api_add_water_heater(const esphome_api_water_heater_config_t *config);
 esphome_api_entity_t *esphome_api_add_media_player(const esphome_api_media_player_config_t *config);
 esphome_api_entity_t *esphome_api_add_camera(const esphome_api_camera_config_t *config);
+esphome_api_entity_t *esphome_api_add_action(const esphome_api_action_config_t *config);
+
+/**
+ * Removes an entity or action. The pointer must not be used afterwards, and
+ * another thread must not be publishing to it at the same time. Safe from a
+ * callback, also the entity's own. As with adding, connected clients are
+ * asked to reconnect so that they read the new list; Home Assistant then
+ * shows the entity as no longer provided by the device, and it can be
+ * deleted there. The slot in the entity table becomes free again about half
+ * a second later, when the clients are told.
+ */
+void esphome_api_remove(esphome_api_entity_t *entity);
 
 /**
  * Starts listening and, on ESP-IDF, advertises the device over mDNS. The
@@ -942,6 +1045,15 @@ typedef enum {
  * that does not go through ESP_LOGx.
  */
 void esphome_api_log(esphome_api_log_level_t level, const char *format, ...) __attribute__((format(printf, 2, 3)));
+
+/**
+ * Answers the call being handled; valid only inside the action's callback.
+ * On failure, error_message says why (Home Assistant shows it). json is the
+ * response data, a JSON object as text, for actions that return data; NULL
+ * for none. Does nothing when the caller is not waiting for an answer.
+ */
+void esphome_api_action_respond(esphome_api_entity_t *action, bool success, const char *error_message,
+                                const char *json);
 
 /** Number of clients that have completed the hello handshake. */
 int esphome_api_client_count(void);

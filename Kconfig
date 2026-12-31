@@ -12,7 +12,18 @@ menu "ESPHome native API"
     config ESPHOME_API_MAX_ENTITIES
         int "Maximum number of entities"
         range 1 256
-        default 32
+        default 48
+        help
+            Actions count too. Each slot costs one pointer.
+
+    config ESPHOME_API_TIME_SYNC_INTERVAL
+        int "Seconds between time requests"
+        range 0 86400
+        default 900
+        help
+            How often each client is asked for the time, when the firmware
+            enabled time sync (sync_clock or on_clock). Clients are always
+            asked when they connect; 0 asks only then.
 
     config ESPHOME_API_TASK_STACK_SIZE
         int "Server thread stack size"

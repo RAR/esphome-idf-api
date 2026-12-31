@@ -322,6 +322,88 @@ static void on_camera(esphome_api_entity_t *camera, bool stream, void *ctx)
     }
 }
 
+static uint32_t s_clock_epoch;
+static char s_clock_timezone[64];
+static esphome_api_entity_t *s_level;
+static esphome_api_entity_t *s_late_sensor;
+static esphome_api_entity_t *s_late_text;
+static esphome_api_entity_t *s_check;
+
+static void on_clock(uint32_t epoch_seconds, const char *timezone, void *ctx)
+{
+    (void)ctx;
+    s_clock_epoch = epoch_seconds;
+    snprintf(s_clock_timezone, sizeof(s_clock_timezone), "%s", timezone);
+}
+
+/* Answers with its arguments, so the test can see how each type arrived. */
+static void on_echo(esphome_api_entity_t *action, const esphome_api_action_call_t *call, void *ctx)
+{
+    (void)ctx;
+    const esphome_api_action_value_t *a = call->args;
+    char json[512];
+    int n = snprintf(json, sizeof(json), "{\"n\":%d,\"wants\":%d,\"b\":%d,\"i\":%d,\"f\":%g,\"s\":\"%s\",\"bools\":[",
+                     (int)call->arg_count, call->wants_response, a[0].b, (int)a[1].i, (double)a[2].f, a[3].s);
+    for (size_t i = 0; i < a[4].count; i++) {
+        n += snprintf(json + n, sizeof(json) - (size_t)n, "%s%d", i ? "," : "", a[4].bools[i]);
+    }
+    n += snprintf(json + n, sizeof(json) - (size_t)n, "],\"ints\":[");
+    for (size_t i = 0; i < a[5].count; i++) {
+        n += snprintf(json + n, sizeof(json) - (size_t)n, "%s%d", i ? "," : "", (int)a[5].ints[i]);
+    }
+    n += snprintf(json + n, sizeof(json) - (size_t)n, "],\"floats\":[");
+    for (size_t i = 0; i < a[6].count; i++) {
+        n += snprintf(json + n, sizeof(json) - (size_t)n, "%s%g", i ? "," : "", (double)a[6].floats[i]);
+    }
+    n += snprintf(json + n, sizeof(json) - (size_t)n, "],\"strings\":[");
+    for (size_t i = 0; i < a[7].count; i++) {
+        n += snprintf(json + n, sizeof(json) - (size_t)n, "%s\"%s\"", i ? "," : "", a[7].strings[i]);
+    }
+    snprintf(json + n, sizeof(json) - (size_t)n, "]}");
+    esphome_api_action_respond(action, true, NULL, json);
+}
+
+static void on_get_clock(esphome_api_entity_t *action, const esphome_api_action_call_t *call, void *ctx)
+{
+    (void)call;
+    (void)ctx;
+    char json[128];
+    snprintf(json, sizeof(json), "{\"epoch\":%u,\"timezone\":\"%s\"}", (unsigned)s_clock_epoch, s_clock_timezone);
+    esphome_api_action_respond(action, true, NULL, json);
+}
+
+static void on_set_level(esphome_api_entity_t *action, const esphome_api_action_call_t *call, void *ctx)
+{
+    (void)action;
+    (void)ctx;
+    esphome_api_number_publish(s_level, call->args[0].f);
+}
+
+/* Fails when told to, and otherwise leaves the answer to the server. */
+static void on_check(esphome_api_entity_t *action, const esphome_api_action_call_t *call, void *ctx)
+{
+    (void)ctx;
+    if (!call->args[0].b) {
+        esphome_api_action_respond(action, false, "not ok", NULL);
+    }
+}
+
+/* Removes an entity and an action, and replaces a third under the same name. */
+static void on_tidy(esphome_api_entity_t *action, const esphome_api_action_call_t *call, void *ctx)
+{
+    (void)action;
+    (void)call;
+    (void)ctx;
+    esphome_api_remove(s_late_text);
+    esphome_api_remove(s_check);
+    esphome_api_remove(s_late_sensor);
+    s_late_sensor = esphome_api_add_sensor(&(esphome_api_sensor_config_t){
+        .entity = { .name = "Late Sensor" },
+        .unit_of_measurement = "V",
+    });
+    esphome_api_sensor_publish(s_late_sensor, 9.0f);
+}
+
 /* Pressing the button adds two entities while clients are connected. */
 static void on_press(esphome_api_entity_t *button, void *ctx)
 {
@@ -331,11 +413,11 @@ static void on_press(esphome_api_entity_t *button, void *ctx)
     printf("button pressed\n");
     fflush(stdout);
     if (presses++ == 0) {
-        esphome_api_entity_t *late = esphome_api_add_sensor(&(esphome_api_sensor_config_t){
+        s_late_sensor = esphome_api_add_sensor(&(esphome_api_sensor_config_t){
             .entity = { .name = "Late Sensor" },
         });
-        esphome_api_add_text_sensor(&(esphome_api_entity_config_t){ .name = "Late Text" });
-        esphome_api_sensor_publish(late, 7.0f);
+        s_late_text = esphome_api_add_text_sensor(&(esphome_api_entity_config_t){ .name = "Late Text" });
+        esphome_api_sensor_publish(s_late_sensor, 7.0f);
     }
 }
 
@@ -353,9 +435,16 @@ int main(int argc, char **argv)
             .project_version = "0.1.0",
             .port = port,
             .encryption_key = argc > 2 ? argv[2] : NULL,
+            .on_clock = on_clock,
         }) != 0) {
         return 1;
     }
+
+    /* Removing before the server starts frees the slot at once. */
+    esphome_api_entity_t *scrapped = esphome_api_add_sensor(&(esphome_api_sensor_config_t){
+        .entity = { .name = "Scrapped" },
+    });
+    esphome_api_remove(scrapped);
 
     esphome_api_entity_t *temp = esphome_api_add_sensor(&(esphome_api_sensor_config_t){
         .entity = { .name = "Temperature", .device_class = "temperature" },
@@ -570,6 +659,50 @@ int main(int argc, char **argv)
     esphome_api_select_publish(mode, "Turbo");
     esphome_api_select_publish(mode, "Eco");
     if (!temp || !offset || !door || !never || !relay || !level || !button || !status) {
+        return 1;
+    }
+    s_level = level;
+    esphome_api_entity_t *echo = esphome_api_add_action(&(esphome_api_action_config_t){
+        .name = "Echo Args",
+        .description = "Returns its arguments",
+        .args = {
+            { "flag", ESPHOME_API_ARG_BOOL },
+            { "count", ESPHOME_API_ARG_INT },
+            { "ratio", ESPHOME_API_ARG_FLOAT },
+            { "label", ESPHOME_API_ARG_STRING },
+            { "flags", ESPHOME_API_ARG_BOOL_ARRAY },
+            { "counts", ESPHOME_API_ARG_INT_ARRAY },
+            { "ratios", ESPHOME_API_ARG_FLOAT_ARRAY },
+            { "labels", ESPHOME_API_ARG_STRING_ARRAY },
+        },
+        .response = ESPHOME_API_RESPONSE_OPTIONAL,
+        .on_call = on_echo,
+    });
+    esphome_api_entity_t *get_clock = esphome_api_add_action(&(esphome_api_action_config_t){
+        .name = "get_clock",
+        .response = ESPHOME_API_RESPONSE_ONLY,
+        .on_call = on_get_clock,
+    });
+    esphome_api_entity_t *set_level = esphome_api_add_action(&(esphome_api_action_config_t){
+        .name = "set_level",
+        .args = { { "value", ESPHOME_API_ARG_FLOAT } },
+        .on_call = on_set_level,
+    });
+    s_check = esphome_api_add_action(&(esphome_api_action_config_t){
+        .name = "check",
+        .args = { { "ok", ESPHOME_API_ARG_BOOL } },
+        .response = ESPHOME_API_RESPONSE_STATUS,
+        .on_call = on_check,
+    });
+    esphome_api_entity_t *tidy = esphome_api_add_action(&(esphome_api_action_config_t){
+        .name = "tidy",
+        .on_call = on_tidy,
+    });
+    if (!echo || !get_clock || !set_level || !s_check || !tidy) {
+        return 1;
+    }
+    /* An action may share a name with an entity, but not with another action. */
+    if (esphome_api_add_action(&(esphome_api_action_config_t){ .name = "Tidy" })) {
         return 1;
     }
     /* A second entity with the same name and type must be refused. */

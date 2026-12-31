@@ -19,11 +19,12 @@ contains no ESPHome source code and does not depend on the ESPHome framework.
 | Date, time, datetime, update, water heater | Done |
 | Media player (commands and state; playback is the application's) | Done |
 | Camera (JPEG images on request, single or stream) | Done |
-| Adding entities after start | Done |
+| Adding and removing entities after start | Done |
 | mDNS advertisement (`_esphomelib._tcp`) | Done |
 | Logs (ESP_LOGx output forwarded to log viewers) | Done |
-| Time sync, actions | Not implemented |
-| Removing entities | Not implemented |
+| Time from Home Assistant (system clock and timezone) | Done |
+| Actions that Home Assistant can call, with arguments and responses | Done |
+| Calling Home Assistant actions and reading its states from the device | Not implemented |
 
 The protocol core is tested on a desktop host against `aioesphomeapi`, the
 client library Home Assistant uses, in both plaintext and encrypted mode. The
@@ -118,6 +119,11 @@ complete project.
   therefore makes the server ask connected clients to disconnect; they
   reconnect within a few seconds and pick up the new list. Register what is
   known up front before starting, to avoid that reconnect.
+- `esphome_api_remove()` takes an entity or action away, with the same
+  reconnect. Home Assistant keeps the entity, marked as no longer provided by
+  the device, until it is deleted there. The pointer is invalid once the call
+  returns. The slot in the entity table is reused about half a second later,
+  so a full table cannot take a replacement before then.
 - Entity keys are derived from entity names. Renaming an entity creates a new
   entity in Home Assistant.
 - Publish calls are thread-safe and never block on the network. Clients receive
@@ -156,6 +162,18 @@ complete project.
   other text. Nothing is captured while nobody is viewing, lines are cut at
   255 bytes, and lines that arrive faster than the buffer drains are dropped
   and reported as a count. Logging from interrupt handlers is not forwarded.
+- With `sync_clock` set in the configuration, each client is asked for the
+  time when it connects and every 15 minutes after (menuconfig), and the
+  answer sets the system clock and `TZ`, so `localtime()` matches the Home
+  Assistant installation. Any client's answer is taken, also a log viewer's.
+  Use `on_clock` without `sync_clock` to handle the time yourself.
+- An action (`esphome_api_add_action()`) appears in Home Assistant as
+  `esphome.<device>_<name>`, with up to eight arguments (bool, int, float,
+  string, and arrays of those). Argument values are valid only during the
+  callback. An action with a response must answer from inside its callback
+  with `esphome_api_action_respond()`; there is no way to answer later, so
+  it does not suit work that takes long. A call and its arguments must fit
+  the 512-byte receive buffer, and response data must fit in about 950 bytes.
 - Date and time commands are range-checked (month 1..12, day 1..31, hour
   0..23) but not checked against the calendar.
 - Options (client slots, entity limit, stack size, mDNS, encryption support)

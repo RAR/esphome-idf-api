@@ -3,6 +3,9 @@
  * Set the Wi-Fi credentials under "Example Connection Configuration" in
  * menuconfig, and optionally an encryption key under "ESPHome API example".
  */
+#include <stdio.h>
+#include <time.h>
+
 #include "esp_event.h"
 #include "esp_system.h"
 #include "esp_heap_caps.h"
@@ -128,30 +131,67 @@ static void on_note_command(esphome_api_entity_t *text, const char *value, void 
 }
 
 /* Entities can be added while clients are connected; they reconnect to see them. */
+static esphome_api_entity_t *s_extra;
+
 static void on_add_sensor(esphome_api_entity_t *button, void *ctx)
 {
-    static esphome_api_entity_t *extra;
-    if (!extra) {
-        extra = esphome_api_add_sensor(&(esphome_api_sensor_config_t){
+    if (!s_extra) {
+        s_extra = esphome_api_add_sensor(&(esphome_api_sensor_config_t){
             .entity = { .name = "Added Later", .icon = "mdi:plus" },
         });
     }
-    esphome_api_sensor_publish(extra, (float)(esp_timer_get_time() / 1000000));
+    esphome_api_sensor_publish(s_extra, (float)(esp_timer_get_time() / 1000000));
 }
 
-void app_main(void)
+static void on_remove_sensor(esphome_api_entity_t *button, void *ctx)
 {
-    esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        /* NVS left by other firmware, or in an older format. */
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        err = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(err);
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    ESP_ERROR_CHECK(example_connect());
+    esphome_api_remove(s_extra);
+    s_extra = NULL;
+}
 
+/* Home Assistant's clock has just been copied to the system clock. */
+static void on_clock(uint32_t epoch_seconds, const char *timezone, void *ctx)
+{
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        char text[32];
+        time_t now = (time_t)epoch_seconds;
+        struct tm local;
+        strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S", localtime_r(&now, &local));
+        ESP_LOGI(TAG, "clock set: %s (%s)", text, *timezone ? timezone : "no timezone");
+    }
+}
+
+static esphome_api_entity_t *s_note;
+
+/* Action esphome.idf_demo_set_note: text. */
+static void on_set_note(esphome_api_entity_t *action, const esphome_api_action_call_t *call, void *ctx)
+{
+    ESP_LOGI(TAG, "set_note(\"%s\")", call->args[0].s);
+    esphome_api_text_publish(s_note, call->args[0].s);
+}
+
+/* Action esphome.idf_demo_get_status: returns data to the caller. */
+static void on_get_status(esphome_api_entity_t *action, const esphome_api_action_call_t *call, void *ctx)
+{
+    char json[96];
+    snprintf(json, sizeof(json), "{\"uptime\":%lld,\"free_heap\":%u,\"time\":%lld}",
+             (long long)(esp_timer_get_time() / 1000000), (unsigned)heap_caps_get_free_size(MALLOC_CAP_DEFAULT),
+             (long long)time(NULL));
+    esphome_api_action_respond(action, true, NULL, json);
+}
+
+static esphome_api_entity_t *s_uptime;
+static esphome_api_entity_t *s_heap;
+static esphome_api_entity_t *s_client;
+
+/*
+ * A function of its own, so that the entity descriptions, which are sizeable
+ * as locals, are off the main task's stack again while it does other work.
+ */
+static __attribute__((noinline)) bool start_api(void)
+{
     esphome_api_init(&(esphome_api_config_t){
         .name = "idf-demo",
         .friendly_name = "IDF Demo",
@@ -160,20 +200,22 @@ void app_main(void)
         .project_name = "example.idf_demo",
         .project_version = "0.2.0",
         .encryption_key = CONFIG_EXAMPLE_API_ENCRYPTION_KEY[0] ? CONFIG_EXAMPLE_API_ENCRYPTION_KEY : NULL,
+        .sync_clock = true,
+        .on_clock = on_clock,
     });
 
-    esphome_api_entity_t *uptime = esphome_api_add_sensor(&(esphome_api_sensor_config_t){
+    s_uptime = esphome_api_add_sensor(&(esphome_api_sensor_config_t){
         .entity = { .name = "Uptime", .device_class = "duration", .category = ESPHOME_API_CATEGORY_DIAGNOSTIC },
         .unit_of_measurement = "s",
         .state_class = ESPHOME_API_STATE_CLASS_TOTAL_INCREASING,
     });
-    esphome_api_entity_t *heap = esphome_api_add_sensor(&(esphome_api_sensor_config_t){
+    s_heap = esphome_api_add_sensor(&(esphome_api_sensor_config_t){
         .entity = { .name = "Free Heap", .icon = "mdi:memory", .category = ESPHOME_API_CATEGORY_DIAGNOSTIC },
         .unit_of_measurement = "kB",
         .accuracy_decimals = 1,
         .state_class = ESPHOME_API_STATE_CLASS_MEASUREMENT,
     });
-    esphome_api_entity_t *client = esphome_api_add_binary_sensor(&(esphome_api_entity_config_t){
+    s_client = esphome_api_add_binary_sensor(&(esphome_api_entity_config_t){
         .name = "Second Client Connected",
         .device_class = "connectivity",
     });
@@ -243,10 +285,27 @@ void app_main(void)
         .entity = { .name = "Add Sensor" },
         .on_press = on_add_sensor,
     });
+    esphome_api_add_button(&(esphome_api_button_config_t){
+        .entity = { .name = "Remove Sensor" },
+        .on_press = on_remove_sensor,
+    });
+    esphome_api_add_action(&(esphome_api_action_config_t){
+        .name = "set_note",
+        .description = "Sets the Note text",
+        .args = { { "text", ESPHOME_API_ARG_STRING } },
+        .on_call = on_set_note,
+    });
+    esphome_api_add_action(&(esphome_api_action_config_t){
+        .name = "get_status",
+        .description = "Returns uptime, free heap and the device's clock",
+        .response = ESPHOME_API_RESPONSE_ONLY,
+        .on_call = on_get_status,
+    });
+    s_note = note;
 
     if (esphome_api_start() != 0) {
         ESP_LOGE(TAG, "esphome_api_start failed");
-        return;
+        return false;
     }
     esphome_api_switch_publish(relay, false);
     esphome_api_number_publish(interval, (float)s_interval_s);
@@ -260,11 +319,29 @@ void app_main(void)
     esphome_api_text_publish(note, "");
     esphome_api_text_sensor_publish(reset_reason, esp_reset_reason() == ESP_RST_POWERON ? "power on" :
                                                   esp_reset_reason() == ESP_RST_SW ? "software" : "other");
+    return true;
+}
 
+void app_main(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        /* NVS left by other firmware, or in an older format. */
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    ESP_ERROR_CHECK(example_connect());
+
+    if (!start_api()) {
+        return;
+    }
     for (;;) {
-        esphome_api_sensor_publish(uptime, (float)(esp_timer_get_time() / 1000000));
-        esphome_api_sensor_publish(heap, (float)heap_caps_get_free_size(MALLOC_CAP_DEFAULT) / 1024.0f);
-        esphome_api_binary_sensor_publish(client, esphome_api_client_count() > 1);
+        esphome_api_sensor_publish(s_uptime, (float)(esp_timer_get_time() / 1000000));
+        esphome_api_sensor_publish(s_heap, (float)heap_caps_get_free_size(MALLOC_CAP_DEFAULT) / 1024.0f);
+        esphome_api_binary_sensor_publish(s_client, esphome_api_client_count() > 1);
         vTaskDelay(pdMS_TO_TICKS(s_interval_s * 1000));
     }
 }
