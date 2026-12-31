@@ -423,6 +423,37 @@ async def run(psk):
     assert sum(1 for s in history if s.key == camera.key and len(s.data) == 5000) == 1
     print("water heater, media player and camera ok")
 
+    # Logs: only lines at the requested level or below, and nothing after unsubscribing.
+    logs = []
+    client.subscribe_logs(lambda m: logs.append((int(m.level), bytes(m.message))), log_level=3)
+    await asyncio.sleep(0.2)
+    client.switch_command(relay.key, True)
+    await wait_for(lambda: (3, b"relay -> ON") in logs, "info log line")
+    assert not any(b"detail" in text for _, text in logs), logs
+    client.subscribe_logs(lambda m: None, log_level=5)
+    await asyncio.sleep(0.2)
+    client.switch_command(relay.key, False)
+    await wait_for(lambda: (5, b"relay detail 0") in logs, "debug log line")
+    assert logs.index((3, b"relay -> OFF")) < logs.index((5, b"relay detail 0"))
+    client.number_command(level.key, 99.0)
+    await wait_for(lambda: any(b"log lines dropped" in text for _, text in logs), "dropped notice")
+    flood = [text for lvl, text in logs if text.startswith(b"flood")]
+    assert 5 < len(flood) < 100 and flood[0] == b"flood 000 " + b"0" * 100, len(flood)
+    dropped = next(text for _, text in logs if b"dropped" in text)
+    assert dropped == b"(%d log lines dropped)" % (100 - len(flood)), (dropped, len(flood))
+    client.subscribe_logs(lambda m: None, log_level=0)
+    await asyncio.sleep(0.2)
+    count = len(logs)
+    client.switch_command(relay.key, True)
+    await wait_for(lambda: states[relay.key].state is True, "switch on after logs")
+    client.switch_command(relay.key, False)
+    await wait_for(lambda: states[relay.key].state is False, "switch off after logs")
+    await asyncio.sleep(0.2)
+    assert len(logs) == count, logs[count:]
+    client.number_command(level.key, 12.5)
+    await wait_for(lambda: math.isclose(states[level.key].state, 12.5), "number restored")
+    print("logs ok")
+
     # A second client gets its own full set of states.
     second = APIClient("127.0.0.1", PORT, None, noise_psk=psk)
     await second.connect(login=True)

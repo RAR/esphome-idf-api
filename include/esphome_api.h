@@ -918,6 +918,31 @@ bool esphome_api_camera_wanted(void);
  */
 void esphome_api_event_fire(esphome_api_entity_t *event, const char *type);
 
+/** Values match ESPHome's LogLevel. */
+typedef enum {
+    ESPHOME_API_LOG_ERROR = 1,
+    ESPHOME_API_LOG_WARN = 2,
+    ESPHOME_API_LOG_INFO = 3,
+    ESPHOME_API_LOG_CONFIG = 4,
+    ESPHOME_API_LOG_DEBUG = 5,
+    ESPHOME_API_LOG_VERBOSE = 6,
+    ESPHOME_API_LOG_VERY_VERBOSE = 7,
+} esphome_api_log_level_t;
+
+/**
+ * Sends a log line to the clients that are viewing logs at this level or a
+ * more verbose one (the "Logs" view of the ESPHome dashboard, `esphome logs`,
+ * or Home Assistant's own log when enabled for the device). Safe from any
+ * thread, but not from an interrupt handler. Lines are cut at 255 bytes, and
+ * dropped when nobody is listening or when they arrive faster than they can
+ * be sent.
+ *
+ * On ESP-IDF the output of ESP_LOGx is forwarded automatically (see
+ * ESPHOME_API_FORWARD_ESP_LOG in menuconfig), so this is only needed for text
+ * that does not go through ESP_LOGx.
+ */
+void esphome_api_log(esphome_api_log_level_t level, const char *format, ...) __attribute__((format(printf, 2, 3)));
+
 /** Number of clients that have completed the hello handshake. */
 int esphome_api_client_count(void);
 

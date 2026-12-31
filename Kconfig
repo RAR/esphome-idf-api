@@ -29,6 +29,23 @@ menu "ESPHome native API"
             Upper bound on the delay between a publish call and the state
             being written to the socket.
 
+    config ESPHOME_API_FORWARD_ESP_LOG
+        bool "Forward ESP_LOGx output to log viewers"
+        default y
+        help
+            Installs a hook with esp_log_set_vprintf() so that everything the
+            firmware logs also goes to clients viewing the device's logs
+            (ESPHome dashboard, `esphome logs`). Console output is unchanged.
+            Nothing is captured while no client is viewing logs.
+
+    config ESPHOME_API_LOG_BUFFER_SIZE
+        int "Log buffer size (bytes)"
+        range 512 16384
+        default 2048
+        help
+            Log lines wait here for the server thread. Two buffers of this
+            size are allocated. Lines that do not fit are dropped and counted.
+
     config ESPHOME_API_MDNS
         bool "Advertise over mDNS"
         default y

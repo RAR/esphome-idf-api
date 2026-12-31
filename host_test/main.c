@@ -11,6 +11,8 @@ static void on_switch(esphome_api_entity_t *sw, bool state, void *ctx)
     (void)ctx;
     printf("switch command: %s\n", state ? "ON" : "OFF");
     fflush(stdout);
+    esphome_api_log(ESPHOME_API_LOG_INFO, "relay -> %s", state ? "ON" : "OFF");
+    esphome_api_log(ESPHOME_API_LOG_DEBUG, "relay detail %d", state);
     esphome_api_switch_publish(sw, state);
 }
 
@@ -19,6 +21,11 @@ static void on_number(esphome_api_entity_t *number, float value, void *ctx)
     (void)ctx;
     printf("number command: %g\n", (double)value);
     fflush(stdout);
+    if (value == 99.0f) { /* far more log text than the buffer holds */
+        for (int i = 0; i < 100; i++) {
+            esphome_api_log(ESPHOME_API_LOG_WARN, "flood %03d %0100d", i, 0);
+        }
+    }
     esphome_api_number_publish(number, value);
 }
 

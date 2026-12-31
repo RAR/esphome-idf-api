@@ -6,6 +6,7 @@
 
 #include "esp_err.h"
 #include "esp_mac.h"
+#include "freertos/FreeRTOS.h"
 
 #if CONFIG_ESPHOME_API_MDNS
 #include "mdns.h"
@@ -62,4 +63,29 @@ int ea_platform_mdns_start(const ea_device_t *device)
     (void)device;
 #endif
     return 0;
+}
+
+#if CONFIG_ESPHOME_API_FORWARD_ESP_LOG
+static vprintf_like_t s_previous_vprintf;
+
+/* Sees everything ESP_LOGx prints. It still goes to the console as before. */
+static int log_hook(const char *format, va_list args)
+{
+    if (!xPortInIsrContext()) {
+        va_list copy;
+        va_copy(copy, args);
+        ea_log_capture(EA_LOG_LEVEL_DETECT, format, copy);
+        va_end(copy);
+    }
+    return s_previous_vprintf(format, args);
+}
+#endif
+
+void ea_platform_log_start(void)
+{
+#if CONFIG_ESPHOME_API_FORWARD_ESP_LOG
+    if (!s_previous_vprintf) {
+        s_previous_vprintf = esp_log_set_vprintf(log_hook);
+    }
+#endif
 }

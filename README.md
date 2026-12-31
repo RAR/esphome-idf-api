@@ -21,7 +21,8 @@ contains no ESPHome source code and does not depend on the ESPHome framework.
 | Camera (JPEG images on request, single or stream) | Done |
 | Adding entities after start | Done |
 | mDNS advertisement (`_esphomelib._tcp`) | Done |
-| Logs, time, actions | Not implemented |
+| Logs (ESP_LOGx output forwarded to log viewers) | Done |
+| Time sync, actions | Not implemented |
 | Removing entities | Not implemented |
 
 The protocol core is tested on a desktop host against `aioesphomeapi`, the
@@ -149,6 +150,12 @@ complete project.
   and pass it to `esphome_api_camera_publish()`, which copies it; the copy is
   freed once sent. Images go out in 1 kB messages, so this suits small frames
   rather than high frame rates.
+- While a client is viewing logs (ESPHome dashboard, `esphome logs`),
+  everything printed with `ESP_LOGx` at or below the level it asked for is
+  also sent to it; console output is unchanged. `esphome_api_log()` sends
+  other text. Nothing is captured while nobody is viewing, lines are cut at
+  255 bytes, and lines that arrive faster than the buffer drains are dropped
+  and reported as a count. Logging from interrupt handlers is not forwarded.
 - Date and time commands are range-checked (month 1..12, day 1..31, hour
   0..23) but not checked against the calendar.
 - Options (client slots, entity limit, stack size, mDNS, encryption support)

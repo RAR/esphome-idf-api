@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -24,6 +25,9 @@
 #endif
 #ifndef CONFIG_ESPHOME_API_TASK_STACK_SIZE
 #define CONFIG_ESPHOME_API_TASK_STACK_SIZE 4096
+#endif
+#ifndef CONFIG_ESPHOME_API_LOG_BUFFER_SIZE
+#define CONFIG_ESPHOME_API_LOG_BUFFER_SIZE 2048
 #endif
 #ifndef CONFIG_ESPHOME_API_POLL_INTERVAL_MS
 #define CONFIG_ESPHOME_API_POLL_INTERVAL_MS 20
@@ -61,6 +65,17 @@ typedef struct {
 /* Platform hooks: ea_platform_idf.c on ESP-IDF, ea_platform_host.c elsewhere. */
 void ea_platform_default_mac(char out[18]);
 int ea_platform_mdns_start(const ea_device_t *device);
+/* Starts feeding the platform's own log output to ea_log_capture(), if it has any. */
+void ea_platform_log_start(void);
+
+/*
+ * Queues log text for the clients viewing logs. level is an
+ * esphome_api_log_level_t, or EA_LOG_LEVEL_DETECT for output in ESP-IDF's
+ * format, which may arrive in pieces and is cut into lines here. Never logs
+ * and never takes the server's state lock.
+ */
+#define EA_LOG_LEVEL_DETECT (-1)
+void ea_log_capture(int level, const char *format, va_list args);
 
 /* "AA:BB:CC:DD:EE:FF" -> "aabbccddeeff", the form used in mDNS and the Noise hello. */
 void ea_mac_compact(const char *mac, char out[13]);

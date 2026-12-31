@@ -36,6 +36,8 @@
 #define EA_MSG_MAX 1024
 #define EA_FRAME_OVERHEAD 24 /* most a frame adds: Noise header, inner header and tag */
 #define EA_TEXT_MAX 255      /* longest text sensor state, in bytes */
+#define EA_LOG_LINE_MAX 255
+#define EA_LOG_BUF CONFIG_ESPHOME_API_LOG_BUFFER_SIZE
 #define EA_CAMERA_REQUEST_MS 5000      /* how long a request for camera images stays open */
 #define EA_CAMERA_CHUNK (EA_MSG_MAX - 16) /* image bytes per message */
 #define EA_CAMERA_CHUNKS_PER_PASS 32
@@ -79,6 +81,8 @@ enum {
     MSG_SENSOR_STATE = 25,
     MSG_SWITCH_STATE = 26,
     MSG_TEXT_SENSOR_STATE = 27,
+    MSG_SUBSCRIBE_LOGS_REQUEST = 28,
+    MSG_SUBSCRIBE_LOGS_RESPONSE = 29,
     MSG_COVER_COMMAND = 30,
     MSG_FAN_COMMAND = 31,
     MSG_LIGHT_COMMAND = 32,
@@ -362,6 +366,7 @@ typedef struct {
     bool listed;       /* has read the entity list at least once */
     size_t list_index;
     size_t known;      /* entities this client has been told about; states are sent for these only */
+    int log_level;     /* most verbose log level this client wants; 0 for none */
     int64_t cam_single_until; /* wants one camera image until then; 0 when not */
     int64_t cam_stream_until; /* wants camera images until then */
     ea_frame_t *cam_frame;    /* image being sent, holding a reference */
@@ -405,6 +410,21 @@ _Static_assert(CONFIG_ESPHOME_API_MAX_CLIENTS <= 32, "dirty mask holds at most 3
 
 static ea_state_t *s;
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/*
+ * Log lines on their way to clients. They are written from any thread, also
+ * from inside this file's own logging while s_lock is held, so they have a
+ * lock of their own, and nothing logs or takes s_lock while holding it.
+ * A record is: level, length (two bytes), text.
+ */
+static pthread_mutex_t s_log_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile int s_log_level; /* most verbose level any client wants; 0 while nobody listens */
+static uint8_t *s_log_in;        /* EA_LOG_BUF bytes, filled by ea_log_capture() */
+static uint8_t *s_log_out;       /* EA_LOG_BUF bytes, only touched by the server thread */
+static size_t s_log_len;
+static unsigned s_log_dropped;
+static char s_log_partial[EA_LOG_LINE_MAX + 1]; /* a line that has not ended yet */
+static size_t s_log_partial_len;
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -465,12 +485,101 @@ static size_t entity_count(void)
 
 /* ------------------------------------------------------------ connections */
 
+/* ------------------------------------------------------------------- logs */
+
+/* Caller holds s_log_lock. */
+static void log_append(int level, const char *text, size_t len)
+{
+    while (len > 0 && (text[len - 1] == '\n' || text[len - 1] == '\r')) {
+        len--;
+    }
+    if (len == 0 || level > s_log_level) {
+        return;
+    }
+    if (s_log_len + 3 + len > EA_LOG_BUF) {
+        s_log_dropped++;
+        return;
+    }
+    uint8_t *rec = s_log_in + s_log_len;
+    rec[0] = (uint8_t)level;
+    rec[1] = (uint8_t)len;
+    rec[2] = (uint8_t)(len >> 8);
+    memcpy(rec + 3, text, len);
+    s_log_len += 3 + len;
+}
+
+/* ESP-IDF lines look like "I (1234) tag: text", with a colour escape in front when colours are on. */
+static int log_detect_level(const char *line)
+{
+    if (line[0] == '\033') {
+        const char *end = strchr(line, 'm');
+        line = end ? end + 1 : line;
+    }
+    switch (line[0]) {
+    case 'E': return ESPHOME_API_LOG_ERROR;
+    case 'W': return ESPHOME_API_LOG_WARN;
+    case 'D': return ESPHOME_API_LOG_DEBUG;
+    case 'V': return ESPHOME_API_LOG_VERBOSE;
+    default: return ESPHOME_API_LOG_INFO;
+    }
+}
+
+void ea_log_capture(int level, const char *format, va_list args)
+{
+    if (!s_log_level || !s_log_in || (level != EA_LOG_LEVEL_DETECT && level > s_log_level)) {
+        return;
+    }
+    pthread_mutex_lock(&s_log_lock);
+    if (level != EA_LOG_LEVEL_DETECT) {
+        char line[EA_LOG_LINE_MAX + 1];
+        int n = vsnprintf(line, sizeof(line), format, args);
+        log_append(level, line, n < 0 ? 0 : (size_t)n > EA_LOG_LINE_MAX ? EA_LOG_LINE_MAX : (size_t)n);
+    } else {
+        size_t room = sizeof(s_log_partial) - s_log_partial_len;
+        int n = vsnprintf(s_log_partial + s_log_partial_len, room, format, args);
+        bool cut = n >= (int)room; /* too long: send what fits as a line of its own */
+        s_log_partial_len += n < 0 ? 0 : cut ? room - 1 : (size_t)n;
+        if (cut || (s_log_partial_len > 0 && s_log_partial[s_log_partial_len - 1] == '\n')) {
+            log_append(log_detect_level(s_log_partial), s_log_partial, s_log_partial_len);
+            s_log_partial_len = 0;
+        }
+    }
+    pthread_mutex_unlock(&s_log_lock);
+}
+
+void esphome_api_log(esphome_api_log_level_t level, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    ea_log_capture(level, format, args);
+    va_end(args);
+}
+
 /* Caller holds s_lock. */
 static void frame_unref(ea_frame_t *f)
 {
     if (f && --f->refs == 0) {
         free(f);
     }
+}
+
+/* Works out the most verbose level any client wants. Capturing stops when it is 0. */
+static void log_level_update(void)
+{
+    int level = 0;
+    for (size_t i = 0; i < CONFIG_ESPHOME_API_MAX_CLIENTS; i++) {
+        if (s->conns[i].fd >= 0 && s->conns[i].log_level > level) {
+            level = s->conns[i].log_level;
+        }
+    }
+    pthread_mutex_lock(&s_log_lock);
+    s_log_level = level;
+    if (!level) {
+        s_log_len = 0;
+        s_log_partial_len = 0;
+        s_log_dropped = 0;
+    }
+    pthread_mutex_unlock(&s_log_lock);
 }
 
 /* Must not be called with s_lock held. */
@@ -481,6 +590,10 @@ static void conn_close(ea_conn_t *c)
     }
     close(c->fd);
     c->fd = -1;
+    if (c->log_level) {
+        c->log_level = 0;
+        log_level_update();
+    }
     if (c->cam_frame) {
         pthread_mutex_lock(&s_lock);
         frame_unref(c->cam_frame);
@@ -1741,6 +1854,20 @@ static void handle_message(ea_conn_t *c, uint32_t type, const uint8_t *data, siz
     case MSG_CAMERA_IMAGE_REQUEST:
         handle_camera_request(c, data, len);
         break;
+    case MSG_SUBSCRIBE_LOGS_REQUEST: {
+        ea_pb_reader_t r;
+        ea_pb_field_t f;
+        int level = 0;
+        ea_pb_reader_init(&r, data, len);
+        while (ea_pb_next(&r, &f)) {
+            if (f.number == 1 && f.wire == EA_WIRE_VARINT) {
+                level = f.value > ESPHOME_API_LOG_VERY_VERBOSE ? ESPHOME_API_LOG_VERY_VERBOSE : (int)f.value;
+            }
+        }
+        c->log_level = level;
+        log_level_update();
+        break;
+    }
     default:
         /* Log, time, service and other subscriptions are not implemented. */
         break;
@@ -2044,6 +2171,49 @@ static void camera_cleanup(int64_t now)
     pthread_mutex_unlock(&s_lock);
 }
 
+static void log_send(int level, const uint8_t *text, size_t len)
+{
+    for (size_t i = 0; i < CONFIG_ESPHOME_API_MAX_CLIENTS; i++) {
+        ea_conn_t *c = &s->conns[i];
+        if (c->fd >= 0 && c->hello && c->log_level >= level) {
+            if (conn_tx_free(c) < len + 8 + EA_FRAME_OVERHEAD) {
+                conn_flush(c); /* make room if the socket will take what is queued */
+            }
+            ea_pb_writer_t w;
+            ea_pb_writer_init(&w, s->scratch, sizeof(s->scratch));
+            ea_pb_put_varint_always(&w, 1, (uint64_t)level);
+            ea_pb_put_bytes(&w, 3, text, len);
+            conn_send_writer(c, MSG_SUBSCRIBE_LOGS_RESPONSE, &w); /* a client that is behind misses the line */
+        }
+    }
+}
+
+/* Moves the captured log lines out from under their lock, then sends them. */
+static void log_drain(void)
+{
+    if (!s_log_level) {
+        return;
+    }
+    pthread_mutex_lock(&s_log_lock);
+    size_t len = s_log_len;
+    unsigned dropped = s_log_dropped;
+    memcpy(s_log_out, s_log_in, len);
+    s_log_len = 0;
+    s_log_dropped = 0;
+    pthread_mutex_unlock(&s_log_lock);
+
+    for (size_t at = 0; at + 3 <= len;) {
+        size_t n = s_log_out[at + 1] | (size_t)s_log_out[at + 2] << 8;
+        log_send(s_log_out[at], s_log_out + at + 3, n);
+        at += 3 + n;
+    }
+    if (dropped) {
+        char note[48];
+        int n = snprintf(note, sizeof(note), "(%u log lines dropped)", dropped);
+        log_send(ESPHOME_API_LOG_WARN, (const uint8_t *)note, (size_t)n);
+    }
+}
+
 static void conn_service(ea_conn_t *c, int64_t now)
 {
     if (c->fd < 0) {
@@ -2187,6 +2357,7 @@ static void *server_thread(void *arg)
             }
         }
         int64_t now = now_ms();
+        log_drain();
         for (size_t i = 0; i < CONFIG_ESPHOME_API_MAX_CLIENTS; i++) {
             conn_service(&s->conns[i], now);
         }
@@ -2843,6 +3014,20 @@ int esphome_api_start(void)
     s->started = true;
     size_t count = s->entity_count;
     pthread_mutex_unlock(&s_lock);
+
+    /* Logs are optional: without the buffers nothing is captured. */
+    uint8_t *log_in = malloc(EA_LOG_BUF);
+    uint8_t *log_out = malloc(EA_LOG_BUF);
+    if (log_in && log_out) {
+        pthread_mutex_lock(&s_log_lock);
+        s_log_out = log_out;
+        s_log_in = log_in;
+        pthread_mutex_unlock(&s_log_lock);
+        ea_platform_log_start();
+    } else {
+        free(log_in);
+        free(log_out);
+    }
 
     if (ea_platform_mdns_start(&s->device) != 0) {
         EA_LOGW("mDNS advertisement failed; add the device to Home Assistant by address");

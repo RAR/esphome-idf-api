@@ -13,3 +13,7 @@ int ea_platform_mdns_start(const ea_device_t *device)
     (void)device;
     return 0;
 }
+
+void ea_platform_log_start(void)
+{
+}
