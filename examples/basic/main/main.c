@@ -18,11 +18,14 @@
 
 static const char *TAG = "example";
 
+static esphome_api_entity_t *s_relay_event;
+
 static void on_relay_command(esphome_api_entity_t *sw, bool state, void *ctx)
 {
     ESP_LOGI(TAG, "relay -> %s", state ? "ON" : "OFF");
     /* Drive the hardware here, then report the state it ended up in. */
     esphome_api_switch_publish(sw, state);
+    esphome_api_event_fire(s_relay_event, state ? "turned_on" : "turned_off");
 }
 
 static volatile int s_interval_s = 10;
@@ -72,6 +75,56 @@ static void on_cover_command(esphome_api_entity_t *cover, const esphome_api_cove
     }
     ESP_LOGI(TAG, "cover -> position %.2f%s", state.position, cmd->stop ? " (stop)" : "");
     esphome_api_cover_publish(cover, &state);
+}
+
+/* A thermostat that heats whenever its target is above the (fixed) room temperature. */
+static void on_climate_command(esphome_api_entity_t *climate, const esphome_api_climate_command_t *cmd, void *ctx)
+{
+    static esphome_api_climate_state_t state = { .current_temperature = 20.0f, .target_temperature = 21.0f };
+    if (cmd->has_mode) {
+        state.mode = cmd->mode;
+    }
+    if (cmd->has_target_temperature) {
+        state.target_temperature = cmd->target_temperature;
+    }
+    if (cmd->has_preset) {
+        state.preset = cmd->preset;
+    }
+    state.action = state.mode == ESPHOME_API_CLIMATE_MODE_OFF ? ESPHOME_API_CLIMATE_ACTION_OFF :
+                   state.target_temperature > state.current_temperature ? ESPHOME_API_CLIMATE_ACTION_HEATING :
+                                                                         ESPHOME_API_CLIMATE_ACTION_IDLE;
+    ESP_LOGI(TAG, "thermostat -> mode %d, target %.1f", (int)state.mode, state.target_temperature);
+    esphome_api_climate_publish(climate, &state);
+}
+
+static void on_fan_command(esphome_api_entity_t *fan, const esphome_api_fan_command_t *cmd, void *ctx)
+{
+    static esphome_api_fan_state_t state = { .speed_level = 1 };
+    if (cmd->has_on) {
+        state.on = cmd->on;
+    }
+    if (cmd->has_speed_level) {
+        state.speed_level = cmd->speed_level;
+    }
+    if (cmd->has_oscillating) {
+        state.oscillating = cmd->oscillating;
+    }
+    ESP_LOGI(TAG, "fan -> %s, speed %d", state.on ? "ON" : "OFF", state.speed_level);
+    esphome_api_fan_publish(fan, &state);
+}
+
+static void on_lock_command(esphome_api_entity_t *lock, esphome_api_lock_command_t command, const char *code,
+                            void *ctx)
+{
+    ESP_LOGI(TAG, "lock -> %s", command == ESPHOME_API_LOCK_LOCK ? "lock" : "unlock");
+    esphome_api_lock_publish(lock, command == ESPHOME_API_LOCK_LOCK ? ESPHOME_API_LOCK_STATE_LOCKED :
+                                                                      ESPHOME_API_LOCK_STATE_UNLOCKED);
+}
+
+static void on_note_command(esphome_api_entity_t *text, const char *value, void *ctx)
+{
+    ESP_LOGI(TAG, "note -> \"%s\"", value);
+    esphome_api_text_publish(text, value);
 }
 
 /* Entities can be added while clients are connected; they reconnect to see them. */
@@ -152,6 +205,36 @@ void app_main(void)
         .supports_position = true,
         .on_command = on_cover_command,
     });
+    esphome_api_entity_t *thermostat = esphome_api_add_climate(&(esphome_api_climate_config_t){
+        .entity = { .name = "Demo Thermostat" },
+        .modes = ESPHOME_API_BIT(ESPHOME_API_CLIMATE_MODE_OFF) | ESPHOME_API_BIT(ESPHOME_API_CLIMATE_MODE_HEAT),
+        .presets = ESPHOME_API_BIT(ESPHOME_API_CLIMATE_PRESET_HOME) | ESPHOME_API_BIT(ESPHOME_API_CLIMATE_PRESET_AWAY),
+        .supports_current_temperature = true,
+        .supports_action = true,
+        .min_temperature = 5.0f,
+        .max_temperature = 30.0f,
+        .temperature_step = 0.5f,
+        .on_command = on_climate_command,
+    });
+    esphome_api_entity_t *fan = esphome_api_add_fan(&(esphome_api_fan_config_t){
+        .entity = { .name = "Demo Fan" },
+        .speed_count = 3,
+        .supports_oscillation = true,
+        .on_command = on_fan_command,
+    });
+    esphome_api_entity_t *lock = esphome_api_add_lock(&(esphome_api_lock_config_t){
+        .entity = { .name = "Demo Lock" },
+        .on_command = on_lock_command,
+    });
+    esphome_api_entity_t *note = esphome_api_add_text(&(esphome_api_text_config_t){
+        .entity = { .name = "Note", .category = ESPHOME_API_CATEGORY_CONFIG },
+        .max_length = 40,
+        .on_command = on_note_command,
+    });
+    s_relay_event = esphome_api_add_event(&(esphome_api_event_config_t){
+        .entity = { .name = "Relay Event" },
+        .event_types = { "turned_on", "turned_off" },
+    });
     esphome_api_add_button(&(esphome_api_button_config_t){
         .entity = { .name = "Restart", .device_class = "restart", .category = ESPHOME_API_CATEGORY_CONFIG },
         .on_press = on_restart,
@@ -170,6 +253,11 @@ void app_main(void)
     esphome_api_light_publish(light, &(esphome_api_light_state_t){ .brightness = 1.0f, .red = 1.0f, .green = 1.0f,
                                                                     .blue = 1.0f });
     esphome_api_cover_publish(cover, &(esphome_api_cover_state_t){ .position = 0.0f });
+    esphome_api_climate_publish(thermostat, &(esphome_api_climate_state_t){ .current_temperature = 20.0f,
+                                                                           .target_temperature = 21.0f });
+    esphome_api_fan_publish(fan, &(esphome_api_fan_state_t){ .speed_level = 1 });
+    esphome_api_lock_publish(lock, ESPHOME_API_LOCK_STATE_LOCKED);
+    esphome_api_text_publish(note, "");
     esphome_api_text_sensor_publish(reset_reason, esp_reset_reason() == ESP_RST_POWERON ? "power on" :
                                                   esp_reset_reason() == ESP_RST_SW ? "software" : "other");
 

@@ -64,6 +64,12 @@ void ea_pb_put_varint(ea_pb_writer_t *w, uint32_t field, uint64_t value)
     put_raw_varint(w, value);
 }
 
+void ea_pb_put_varint_always(ea_pb_writer_t *w, uint32_t field, uint64_t value)
+{
+    put_tag(w, field, EA_WIRE_VARINT);
+    put_raw_varint(w, value);
+}
+
 void ea_pb_put_bool(ea_pb_writer_t *w, uint32_t field, bool value)
 {
     ea_pb_put_varint(w, field, value ? 1 : 0);

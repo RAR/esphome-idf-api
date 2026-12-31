@@ -14,7 +14,14 @@ from pathlib import Path
 
 from aioesphomeapi import (
     APIClient,
+    APIVersion,
+    ClimateInfo,
     CoverInfo,
+    EventInfo,
+    FanInfo,
+    LockInfo,
+    TextInfo,
+    ValveInfo,
     LightInfo,
     BinarySensorInfo,
     ButtonInfo,
@@ -33,7 +40,8 @@ KEY = "QRTIErOb/fcE9Ukd/5qA3RGYMn0Y+p06U58SCtOXvPc="
 WRONG_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 INITIAL = sorted(
     ["Add Entities", "Blind", "Front Door", "Lamp", "Level", "Mode", "Never Published", "Offset"]
-    + ["Plain Light", "Relay", "Status", "Temperature"]
+    + ["Plain Light", "Relay", "Status", "Temperature", "Thermostat", "Plain Climate", "Ceiling Fan"]
+    + ["Front Lock", "Plain Lock", "Water Valve", "Label", "Doorbell"]
 )
 BINARY = Path(__file__).parent / "build" / "host_test"
 
@@ -129,9 +137,10 @@ async def run(psk):
 
     client.subscribe_states(on_state)
     # The button has no state; the blind and the plain light have not published one.
-    await wait_for(lambda: len(states) == 9, "initial states")
+    # Nor have the fan and the valve, and an event is not a state.
+    await wait_for(lambda: len(states) == 14, "initial states")
     await asyncio.sleep(0.1)
-    assert len(states) == 9, states
+    assert len(states) == 14, sorted(type(s).__name__ for s in states.values())
     mode = by_name["Mode"]
     assert mode.options == ["Eco", "Comfort", "Boost"] and states[mode.key].state == "Eco"
     st = states[lamp.key]
@@ -188,12 +197,115 @@ async def run(psk):
         "Eco", "Boost", "Comfort"]
     print("light, cover and select commands ok")
 
+    thermo = by_name["Thermostat"]
+    assert isinstance(thermo, ClimateInfo), thermo
+    assert [int(m) for m in thermo.supported_modes] == [0, 1, 3], thermo
+    assert [int(m) for m in thermo.supported_fan_modes] == [0, 3], thermo
+    assert [int(m) for m in thermo.supported_swing_modes] == [0, 2], thermo
+    assert [int(m) for m in thermo.supported_presets] == [0, 5], thermo
+    assert thermo.supported_custom_fan_modes == ["Turbo"], thermo
+    assert thermo.supported_custom_presets == ["Party", "Frost Guard"], thermo
+    assert (thermo.visual_min_temperature, thermo.visual_max_temperature) == (5.0, 30.0), thermo
+    assert (thermo.visual_target_temperature_step, thermo.visual_current_temperature_step) == (0.5, 0.1), thermo
+    assert (thermo.visual_min_humidity, thermo.visual_max_humidity) == (30.0, 70.0), thermo
+    # current temperature, supports two-point, target humidity, action
+    assert thermo.feature_flags == 1 | 2 | 16 | 32, thermo
+    assert thermo.supported_feature_flags_compat(APIVersion(1, 12)) == 1 | 4 | 16 | 32, thermo
+    plain = by_name["Plain Climate"]
+    assert plain.feature_flags == 4 and [int(m) for m in plain.supported_modes] == [0], plain
+    assert states[thermo.key].missing_state and states[plain.key].missing_state
+    client.climate_command(thermo.key, mode=3, target_temperature=22.5, fan_mode=3, swing_mode=2, preset=5,
+                           target_humidity=45.0)
+    await wait_for(lambda: not states[thermo.key].missing_state, "climate state")
+    st = states[thermo.key]
+    assert (int(st.mode), int(st.action), int(st.fan_mode), int(st.swing_mode), int(st.preset)) == (3, 3, 3, 2, 5), st
+    assert (st.target_temperature, st.current_temperature, st.target_humidity) == (22.5, 19.5, 45.0), st
+    assert st.custom_fan_mode == "" and st.custom_preset == "", st
+    client.climate_command(thermo.key, mode=1, target_temperature_low=18.0, target_temperature_high=24.0,
+                           custom_fan_mode="Turbo", custom_preset="Frost Guard")
+    await wait_for(lambda: states[thermo.key].custom_preset == "Frost Guard", "climate custom preset")
+    st = states[thermo.key]
+    assert (int(st.mode), int(st.action), st.custom_fan_mode) == (1, 0, "Turbo"), st
+    assert (st.target_temperature_low, st.target_temperature_high, st.target_temperature) == (18.0, 24.0, 22.5), st
+    client.climate_command(thermo.key, mode=0, fan_mode=0, preset=0)
+    await wait_for(lambda: int(states[thermo.key].mode) == 0, "climate off")
+    st = states[thermo.key]
+    assert st.custom_fan_mode == "" and st.custom_preset == "" and int(st.fan_mode) == 0, st
+
+    fan = by_name["Ceiling Fan"]
+    assert isinstance(fan, FanInfo) and fan.supports_speed and fan.supported_speed_count == 4, fan
+    assert fan.supports_oscillation and fan.supports_direction, fan
+    assert fan.supported_preset_modes == ["Breeze", "Sleep"], fan
+    assert fan.key not in states
+    client.fan_command(fan.key, state=True, speed_level=3, oscillating=True, direction=1)
+    await wait_for(lambda: fan.key in states, "fan state")
+    st = states[fan.key]
+    assert st.state and st.oscillating and st.speed_level == 3 and int(st.direction) == 1, st
+    client.fan_command(fan.key, preset_mode="Breeze", direction=0)
+    await wait_for(lambda: states[fan.key].preset_mode == "Breeze", "fan preset")
+    st = states[fan.key]
+    assert st.state and st.speed_level == 3 and int(st.direction) == 0, st
+    client.fan_command(fan.key, state=False)
+    await wait_for(lambda: states[fan.key].state is False, "fan off")
+
+    lock = by_name["Front Lock"]
+    assert isinstance(lock, LockInfo) and lock.supports_open and lock.requires_code, lock
+    assert lock.code_format == r"^\d{4}$", lock
+    plain_lock = by_name["Plain Lock"]
+    assert not plain_lock.supports_open and not plain_lock.requires_code and plain_lock.code_format == ""
+    assert int(states[lock.key].state) == 1 and int(states[plain_lock.key].state) == 0
+    client.lock_command(lock.key, 0)  # unlock without the code
+    await wait_for(lambda: int(states[lock.key].state) == 3, "lock jammed")
+    client.lock_command(lock.key, 0, code="1234")
+    await wait_for(lambda: int(states[lock.key].state) == 2, "unlock")
+    client.lock_command(lock.key, 2, code="1234")
+    await wait_for(lambda: int(states[lock.key].state) == 7, "lock open")
+    client.lock_command(lock.key, 1)
+    await wait_for(lambda: int(states[lock.key].state) == 1, "lock")
+    client.lock_command(plain_lock.key, 2, code="1234")  # cannot open: ignored
+    client.lock_command(plain_lock.key, 1)
+    await wait_for(lambda: int(states[plain_lock.key].state) == 1, "plain lock")
+    assert [int(s.state) for s in history if s.key == plain_lock.key] == [0, 1]
+
+    valve = by_name["Water Valve"]
+    assert isinstance(valve, ValveInfo) and valve.device_class == "water", valve
+    assert valve.supports_position and valve.supports_stop and not valve.assumed_state, valve
+    assert valve.key not in states
+    client.valve_command(valve.key, position=0.5)
+    await wait_for(lambda: valve.key in states, "valve state")
+    assert states[valve.key].position == 0.5 and int(states[valve.key].current_operation) == 1
+    client.valve_command(valve.key, stop=True)
+    await wait_for(lambda: int(states[valve.key].current_operation) == 0, "valve stop")
+    print("climate, fan, lock and valve commands ok")
+
+    label = by_name["Label"]
+    assert isinstance(label, TextInfo) and (label.min_length, label.max_length) == (2, 12), label
+    assert label.pattern == "[a-zé_]*" and int(label.mode) == 0 and int(label.entity_category) == 1, label
+    assert states[label.key].state == "initial" and not states[label.key].missing_state
+    bell = by_name["Doorbell"]
+    assert isinstance(bell, EventInfo) and bell.device_class == "doorbell", bell
+    assert bell.event_types == ["single_click", "double_click"], bell
+    assert bell.key not in states, "an event fired before the client connected"
+    client.text_command(label.key, "x")  # too short: dropped
+    client.text_command(label.key, "thirteen_char")  # too long: dropped
+    client.text_command(label.key, "ééééééééé_12")  # 12 characters in 21 bytes
+    await wait_for(lambda: states[label.key].state == "ééééééééé_12", "text command")
+    client.text_command(label.key, "single_click")  # the host program fires the event of that name
+    await wait_for(lambda: bell.key in states, "event")
+    assert states[bell.key].event_type == "single_click"
+    assert [s.state for s in history if s.key == label.key] == ["initial", "ééééééééé_12", "single_click"]
+    assert sum(1 for s in history if s.key == bell.key) == 1
+    print("text and event ok")
+
     # A second client gets its own full set of states.
     second = APIClient("127.0.0.1", PORT, None, noise_psk=psk)
     await second.connect(login=True)
     second_states = {}
     second.subscribe_states(lambda st: second_states.__setitem__(st.key, st))
-    await wait_for(lambda: len(second_states) == 10, "second client states")
+    await wait_for(lambda: len(second_states) == 17, "second client states")
+    await asyncio.sleep(0.1)
+    assert len(second_states) == 17 and bell.key not in second_states, "an old event reached a new client"
+    assert int(second_states[thermo.key].mode) == 0 and second_states[fan.key].preset_mode == "Breeze"
     assert second_states[blind.key].position == 0.0 and second_states[lamp.key].state is False
     assert math.isclose(second_states[level.key].state, 12.5)
     await second.disconnect()
@@ -212,7 +324,7 @@ async def run(psk):
     assert sorted(by_name) == sorted(INITIAL + ["Late Sensor", "Late Text"]), by_name
     again_states = {}
     again.subscribe_states(lambda st: again_states.__setitem__(st.key, st))
-    await wait_for(lambda: len(again_states) == 12, "states after adding entities")
+    await wait_for(lambda: len(again_states) == 19, "states after adding entities")
     assert math.isclose(again_states[by_name["Late Sensor"].key].state, 7.0)
     assert again_states[by_name["Late Text"].key].missing_state
     await again.disconnect()

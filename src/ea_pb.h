@@ -23,7 +23,8 @@ void ea_pb_put_bool(ea_pb_writer_t *w, uint32_t field, bool value);
 void ea_pb_put_int32(ea_pb_writer_t *w, uint32_t field, int32_t value);
 void ea_pb_put_float(ea_pb_writer_t *w, uint32_t field, float value);
 void ea_pb_put_string(ea_pb_writer_t *w, uint32_t field, const char *value);
-/* Always written, even when zero. */
+/* Always written, even when zero. The varint form is for elements of repeated fields. */
+void ea_pb_put_varint_always(ea_pb_writer_t *w, uint32_t field, uint64_t value);
 void ea_pb_put_fixed32(ea_pb_writer_t *w, uint32_t field, uint32_t value);
 
 enum { EA_WIRE_VARINT = 0, EA_WIRE_FIXED64 = 1, EA_WIRE_LEN = 2, EA_WIRE_FIXED32 = 5 };

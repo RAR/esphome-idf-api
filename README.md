@@ -14,10 +14,12 @@ contains no ESPHome source code and does not depend on the ESPHome framework.
 |---|---|
 | Plaintext transport | Done |
 | Noise encryption (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`) | Done |
-| Sensor, binary sensor, text sensor, switch, number, select, button, light, cover | Done |
+| Sensor, binary sensor, text sensor, switch, number, select, text, button, event | Done |
+| Light, cover, valve, fan, climate, lock | Done |
 | Adding entities after start | Done |
 | mDNS advertisement (`_esphomelib._tcp`) | Done |
-| Climate, fan and other entity types; logs, time, actions | Not implemented |
+| Other entity types (alarm panel, date/time, media player, siren, update, water heater, camera) | Not implemented |
+| Logs, time, actions | Not implemented |
 | Removing entities | Not implemented |
 
 The protocol core is tested on a desktop host against `aioesphomeapi`, the
@@ -116,15 +118,24 @@ complete project.
   the latest value, within `ESPHOME_API_POLL_INTERVAL_MS` (20 ms by default).
   Several updates inside that window are merged, so a binary sensor pulse
   shorter than the interval can be missed.
-- Switch, number and button callbacks run on the server thread. Keep them
-  short. They may publish states and add entities.
+- Command callbacks run on the server thread. Keep them short. They may
+  publish states and add entities.
 - No entity changes state by itself when commanded: publish the new state
   from the callback (or later) once the change is applied.
 - A light command carries only what Home Assistant asked to change (see the
   `has_` flags). Transitions, flashes and effects are passed through for the
   application to implement; the component does no fading itself.
-- Lights and covers have no "unknown" state in the protocol, so nothing is sent
-  for them until their first publish. Publish an initial state after starting.
+- Lights, covers, valves and fans have no "unknown" state in the protocol, so
+  nothing is sent for them until their first publish. Publish an initial state
+  after starting.
+- Climate, fan, cover and valve commands work like light commands: only the
+  parts with a `has_` flag were requested.
+- A lock's code is passed to the callback as received; checking it is the
+  application's job. A text value outside the configured length limits is
+  dropped before the callback.
+- An event is sent to the clients connected when it fires and is not stored.
+  Two events on one entity within the poll interval are merged into the later
+  one, so do not rely on it for bursts.
 - Options (client slots, entity limit, stack size, mDNS, encryption support)
   are under "ESPHome native API" in menuconfig. Encryption support enables
   ChaCha20-Poly1305 in mbedtls and uses its PSA Crypto API.

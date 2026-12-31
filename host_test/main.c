@@ -1,6 +1,7 @@
 /* Host build of the server with a few demo entities, for testing without hardware. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "esphome_api.h"
@@ -70,6 +71,112 @@ static void on_cover(esphome_api_entity_t *cover, const esphome_api_cover_comman
         st.position = cmd->position;
     }
     esphome_api_cover_publish(cover, &st);
+}
+
+static void on_climate(esphome_api_entity_t *climate, const esphome_api_climate_command_t *cmd, void *ctx)
+{
+    static esphome_api_climate_state_t st = { .current_temperature = 19.5f, .target_temperature = 21.0f };
+    static char fan_mode[ESPHOME_API_CLIMATE_NAME_LEN];
+    static char preset[ESPHOME_API_CLIMATE_NAME_LEN];
+    (void)ctx;
+    if (cmd->has_mode) {
+        st.mode = cmd->mode;
+        st.action = cmd->mode == ESPHOME_API_CLIMATE_MODE_HEAT ? ESPHOME_API_CLIMATE_ACTION_HEATING
+                                                               : ESPHOME_API_CLIMATE_ACTION_OFF;
+    }
+    if (cmd->has_target_temperature) {
+        st.target_temperature = cmd->target_temperature;
+    }
+    if (cmd->has_target_temperature_low) {
+        st.target_temperature_low = cmd->target_temperature_low;
+    }
+    if (cmd->has_target_temperature_high) {
+        st.target_temperature_high = cmd->target_temperature_high;
+    }
+    if (cmd->has_fan_mode) {
+        st.fan_mode = cmd->fan_mode;
+        fan_mode[0] = '\0';
+    }
+    if (cmd->has_custom_fan_mode) {
+        snprintf(fan_mode, sizeof(fan_mode), "%s", cmd->custom_fan_mode);
+    }
+    if (cmd->has_swing_mode) {
+        st.swing_mode = cmd->swing_mode;
+    }
+    if (cmd->has_preset) {
+        st.preset = cmd->preset;
+        preset[0] = '\0';
+    }
+    if (cmd->has_custom_preset) {
+        snprintf(preset, sizeof(preset), "%s", cmd->custom_preset);
+    }
+    if (cmd->has_target_humidity) {
+        st.target_humidity = cmd->target_humidity;
+    }
+    st.custom_fan_mode = fan_mode;
+    st.custom_preset = preset;
+    esphome_api_climate_publish(climate, &st);
+}
+
+static void on_fan(esphome_api_entity_t *fan, const esphome_api_fan_command_t *cmd, void *ctx)
+{
+    static esphome_api_fan_state_t st;
+    static char preset[ESPHOME_API_FAN_PRESET_LEN];
+    (void)ctx;
+    if (cmd->has_on) {
+        st.on = cmd->on;
+    }
+    if (cmd->has_oscillating) {
+        st.oscillating = cmd->oscillating;
+    }
+    if (cmd->has_reverse) {
+        st.reverse = cmd->reverse;
+    }
+    if (cmd->has_speed_level) {
+        st.speed_level = cmd->speed_level;
+    }
+    if (cmd->has_preset_mode) {
+        snprintf(preset, sizeof(preset), "%s", cmd->preset_mode);
+    }
+    st.preset_mode = preset;
+    esphome_api_fan_publish(fan, &st);
+}
+
+/* The lock wants the code 1234 to unlock and reports a jam for anything else. */
+static void on_lock(esphome_api_entity_t *lock, esphome_api_lock_command_t command, const char *code, void *ctx)
+{
+    (void)ctx;
+    if (command == ESPHOME_API_LOCK_LOCK) {
+        esphome_api_lock_publish(lock, ESPHOME_API_LOCK_STATE_LOCKED);
+    } else if (!code || strcmp(code, "1234") != 0) {
+        esphome_api_lock_publish(lock, ESPHOME_API_LOCK_STATE_JAMMED);
+    } else {
+        esphome_api_lock_publish(lock, command == ESPHOME_API_LOCK_OPEN ? ESPHOME_API_LOCK_STATE_OPEN
+                                                                        : ESPHOME_API_LOCK_STATE_UNLOCKED);
+    }
+}
+
+static void on_valve(esphome_api_entity_t *valve, const esphome_api_valve_command_t *cmd, void *ctx)
+{
+    static esphome_api_valve_state_t st;
+    (void)ctx;
+    if (cmd->stop) {
+        st.operation = ESPHOME_API_COVER_IDLE;
+    } else if (cmd->has_position) {
+        st.operation = cmd->position > st.position ? ESPHOME_API_COVER_OPENING : ESPHOME_API_COVER_CLOSING;
+        st.position = cmd->position;
+    }
+    esphome_api_valve_publish(valve, &st);
+}
+
+static esphome_api_entity_t *s_doorbell;
+
+/* Setting the text also fires the doorbell event named by the new value, if there is one. */
+static void on_text(esphome_api_entity_t *text, const char *value, void *ctx)
+{
+    (void)ctx;
+    esphome_api_text_publish(text, value);
+    esphome_api_event_fire(s_doorbell, value);
 }
 
 /* Pressing the button adds two entities while clients are connected. */
@@ -168,9 +275,82 @@ int main(int argc, char **argv)
         .options = { "Eco", "Comfort", "Boost" },
         .on_command = on_select,
     });
-    if (!lamp || !plain_light || !blind || !mode) {
+    esphome_api_entity_t *thermostat = esphome_api_add_climate(&(esphome_api_climate_config_t){
+        .entity = { .name = "Thermostat" },
+        .modes = ESPHOME_API_BIT(ESPHOME_API_CLIMATE_MODE_OFF) | ESPHOME_API_BIT(ESPHOME_API_CLIMATE_MODE_HEAT) |
+                 ESPHOME_API_BIT(ESPHOME_API_CLIMATE_MODE_HEAT_COOL),
+        .fan_modes = ESPHOME_API_BIT(ESPHOME_API_CLIMATE_FAN_ON) | ESPHOME_API_BIT(ESPHOME_API_CLIMATE_FAN_LOW),
+        .swing_modes = ESPHOME_API_BIT(ESPHOME_API_CLIMATE_SWING_OFF) |
+                       ESPHOME_API_BIT(ESPHOME_API_CLIMATE_SWING_VERTICAL),
+        .presets = ESPHOME_API_BIT(ESPHOME_API_CLIMATE_PRESET_NONE) | ESPHOME_API_BIT(ESPHOME_API_CLIMATE_PRESET_ECO),
+        .custom_fan_modes = { "Turbo" },
+        .custom_presets = { "Party", "Frost Guard" },
+        .target = ESPHOME_API_CLIMATE_TARGET_SINGLE_AND_RANGE,
+        .supports_current_temperature = true,
+        .supports_target_humidity = true,
+        .supports_action = true,
+        .min_temperature = 5.0f,
+        .max_temperature = 30.0f,
+        .temperature_step = 0.5f,
+        .current_temperature_step = 0.1f,
+        .min_humidity = 30.0f,
+        .max_humidity = 70.0f,
+        .on_command = on_climate,
+    });
+    esphome_api_entity_t *plain_climate = esphome_api_add_climate(&(esphome_api_climate_config_t){
+        .entity = { .name = "Plain Climate" },
+        .target = ESPHOME_API_CLIMATE_TARGET_RANGE,
+    });
+    esphome_api_entity_t *fan = esphome_api_add_fan(&(esphome_api_fan_config_t){
+        .entity = { .name = "Ceiling Fan" },
+        .speed_count = 4,
+        .supports_oscillation = true,
+        .supports_direction = true,
+        .preset_modes = { "Breeze", "Sleep" },
+        .on_command = on_fan,
+    });
+    esphome_api_entity_t *lock = esphome_api_add_lock(&(esphome_api_lock_config_t){
+        .entity = { .name = "Front Lock" },
+        .supports_open = true,
+        .requires_code = true,
+        .code_format = "^\\d{4}$",
+        .on_command = on_lock,
+    });
+    esphome_api_entity_t *plain_lock = esphome_api_add_lock(&(esphome_api_lock_config_t){
+        .entity = { .name = "Plain Lock" },
+        .on_command = on_lock,
+    });
+    esphome_api_entity_t *valve = esphome_api_add_valve(&(esphome_api_valve_config_t){
+        .entity = { .name = "Water Valve", .device_class = "water" },
+        .supports_position = true,
+        .supports_stop = true,
+        .on_command = on_valve,
+    });
+    esphome_api_entity_t *label = esphome_api_add_text(&(esphome_api_text_config_t){
+        .entity = { .name = "Label", .category = ESPHOME_API_CATEGORY_CONFIG },
+        .min_length = 2,
+        .max_length = 12,
+        .pattern = "[a-zé_]*",
+        .on_command = on_text,
+    });
+    s_doorbell = esphome_api_add_event(&(esphome_api_event_config_t){
+        .entity = { .name = "Doorbell", .device_class = "doorbell" },
+        .event_types = { "single_click", "double_click" },
+    });
+    if (!lamp || !plain_light || !blind || !mode || !thermostat || !plain_climate || !fan || !lock || !plain_lock ||
+        !valve || !label || !s_doorbell) {
         return 1;
     }
+    /* Refused: an event without types, and a fan preset too long for the command buffer. */
+    if (esphome_api_add_event(&(esphome_api_event_config_t){ .entity = { .name = "No Types" } }) ||
+        esphome_api_add_fan(&(esphome_api_fan_config_t){
+            .entity = { .name = "Bad Fan" },
+            .preset_modes = { "a preset name that is longer than 31 bytes" },
+        })) {
+        return 1;
+    }
+    /* Fired before any client connects, so no client may ever see it. */
+    esphome_api_event_fire(s_doorbell, "double_click");
     /* A select without options is refused, and so is publishing an option it does not have. */
     if (esphome_api_add_select(&(esphome_api_select_config_t){ .entity = { .name = "Empty" } })) {
         return 1;
@@ -192,6 +372,8 @@ int main(int argc, char **argv)
     esphome_api_switch_publish(relay, false);
     esphome_api_number_publish(level, 42.5f);
     esphome_api_text_sensor_publish(status, "héllo");
+    esphome_api_text_publish(label, "initial");
+    esphome_api_lock_publish(lock, ESPHOME_API_LOCK_STATE_LOCKED);
     esphome_api_light_publish(lamp, &(esphome_api_light_state_t){ .on = true, .brightness = 0.5f, .red = 1.0f });
     for (int i = 0;; i++) {
         esphome_api_sensor_publish(temp, 20.0f + (float)(i % 50) * 0.1f);

@@ -62,6 +62,7 @@ enum {
     MSG_LIST_ENTITIES_REQUEST = 11,
     MSG_LIST_ENTITIES_BINARY_SENSOR = 12,
     MSG_LIST_ENTITIES_COVER = 13,
+    MSG_LIST_ENTITIES_FAN = 14,
     MSG_LIST_ENTITIES_LIGHT = 15,
     MSG_LIST_ENTITIES_SENSOR = 16,
     MSG_LIST_ENTITIES_SWITCH = 17,
@@ -70,21 +71,37 @@ enum {
     MSG_SUBSCRIBE_STATES_REQUEST = 20,
     MSG_BINARY_SENSOR_STATE = 21,
     MSG_COVER_STATE = 22,
+    MSG_FAN_STATE = 23,
     MSG_LIGHT_STATE = 24,
     MSG_SENSOR_STATE = 25,
     MSG_SWITCH_STATE = 26,
     MSG_TEXT_SENSOR_STATE = 27,
     MSG_COVER_COMMAND = 30,
+    MSG_FAN_COMMAND = 31,
     MSG_LIGHT_COMMAND = 32,
     MSG_SWITCH_COMMAND = 33,
+    MSG_LIST_ENTITIES_CLIMATE = 46,
+    MSG_CLIMATE_STATE = 47,
+    MSG_CLIMATE_COMMAND = 48,
     MSG_LIST_ENTITIES_NUMBER = 49,
     MSG_NUMBER_STATE = 50,
     MSG_NUMBER_COMMAND = 51,
     MSG_LIST_ENTITIES_SELECT = 52,
     MSG_SELECT_STATE = 53,
     MSG_SELECT_COMMAND = 54,
+    MSG_LIST_ENTITIES_LOCK = 58,
+    MSG_LOCK_STATE = 59,
+    MSG_LOCK_COMMAND = 60,
     MSG_LIST_ENTITIES_BUTTON = 61,
     MSG_BUTTON_COMMAND = 62,
+    MSG_LIST_ENTITIES_TEXT = 97,
+    MSG_TEXT_STATE = 98,
+    MSG_TEXT_COMMAND = 99,
+    MSG_LIST_ENTITIES_EVENT = 107,
+    MSG_EVENT = 108,
+    MSG_LIST_ENTITIES_VALVE = 109,
+    MSG_VALVE_STATE = 110,
+    MSG_VALVE_COMMAND = 111,
     MSG_DEVICE_CAPABILITIES_REQUEST = 149,
     MSG_DEVICE_CAPABILITIES_RESPONSE = 150,
 };
@@ -99,6 +116,12 @@ typedef enum {
     EA_LIGHT,
     EA_COVER,
     EA_SELECT,
+    EA_CLIMATE,
+    EA_FAN,
+    EA_LOCK,
+    EA_VALVE,
+    EA_TEXT,
+    EA_EVENT,
 } ea_entity_type_t;
 
 /* Extra data of the larger entity types, allocated only for those. */
@@ -112,12 +135,49 @@ typedef struct {
     char effect[ESPHOME_API_LIGHT_EFFECT_LEN];
 } ea_light_t;
 
+/* Covers and valves. */
 typedef struct {
     bool supports_position;
     bool supports_tilt;
     bool supports_stop;
     esphome_api_cover_state_t state; /* guarded by s_lock */
 } ea_cover_t;
+
+/* Bits of ListEntitiesClimateResponse.feature_flags. */
+enum {
+    EA_CLIMATE_CURRENT_TEMPERATURE = 1 << 0,
+    EA_CLIMATE_SUPPORTS_TWO_POINT = 1 << 1,
+    EA_CLIMATE_REQUIRES_TWO_POINT = 1 << 2,
+    EA_CLIMATE_CURRENT_HUMIDITY = 1 << 3,
+    EA_CLIMATE_TARGET_HUMIDITY = 1 << 4,
+    EA_CLIMATE_ACTION = 1 << 5,
+};
+
+typedef struct {
+    uint32_t modes, fan_modes, swing_modes, presets; /* bit masks of enum values */
+    char *custom_fan_modes[ESPHOME_API_CLIMATE_MAX_CUSTOM];
+    char *custom_presets[ESPHOME_API_CLIMATE_MAX_CUSTOM];
+    uint32_t features;
+    float current_step;
+    float min_humidity;
+    float max_humidity;
+    /* Guarded by s_lock. The state's strings point at the buffers below. */
+    esphome_api_climate_state_t state;
+    char custom_fan_mode[ESPHOME_API_CLIMATE_NAME_LEN];
+    char custom_preset[ESPHOME_API_CLIMATE_NAME_LEN];
+} ea_climate_t;
+
+typedef struct {
+    int speed_count;
+    bool supports_oscillation;
+    bool supports_direction;
+    char *presets[ESPHOME_API_FAN_MAX_PRESETS];
+    /* Guarded by s_lock. state.preset_mode points at preset. */
+    esphome_api_fan_state_t state;
+    char preset[ESPHOME_API_FAN_PRESET_LEN];
+} ea_fan_t;
+
+_Static_assert(ESPHOME_API_EVENT_MAX_TYPES <= ESPHOME_API_SELECT_MAX_OPTIONS, "event types share the options array");
 
 /* Transport of a connection, chosen from the first byte the client sends. */
 typedef enum {
@@ -144,7 +204,10 @@ struct esphome_api_entity {
     float min_value;
     float max_value;
     float step;
-    int mode;
+    int mode;         /* numbers and texts */
+    bool supports_open; /* locks */
+    bool requires_code;
+    char *pattern;    /* texts: pattern; locks: code format */
     union {
         esphome_api_switch_cb_t on_switch;
         esphome_api_number_cb_t on_number;
@@ -152,17 +215,25 @@ struct esphome_api_entity {
         esphome_api_light_cb_t on_light;
         esphome_api_cover_cb_t on_cover;
         esphome_api_select_cb_t on_select;
+        esphome_api_climate_cb_t on_climate;
+        esphome_api_fan_cb_t on_fan;
+        esphome_api_lock_cb_t on_lock;
+        esphome_api_valve_cb_t on_valve;
+        esphome_api_text_cb_t on_text;
     } cb;
     void *ctx;
     ea_light_t *light;
-    ea_cover_t *cover;
-    char **options; /* selects: ESPHOME_API_SELECT_MAX_OPTIONS slots, NULL after the last */
+    ea_cover_t *cover; /* covers and valves */
+    ea_climate_t *climate;
+    ea_fan_t *fan;
+    char **options; /* selects and events: ESPHOME_API_SELECT_MAX_OPTIONS slots, NULL after the last */
 
     /* Guarded by s_lock. */
     bool has_state;
     float value; /* sensors and numbers */
     bool on;     /* binary sensors and switches */
-    char *text;  /* text sensors and selects */
+    int lock_state;
+    char *text;  /* text sensors, texts, selects and the last event type */
     uint32_t dirty; /* one bit per client slot that still needs this state */
 };
 
@@ -400,6 +471,23 @@ static bool conn_send_noise_raw(ea_conn_t *c, uint8_t first, const void *data, s
 
 /* --------------------------------------------------------------- encoders */
 
+/* A repeated enum field holding the values whose bits are set in mask. */
+static void put_mask(ea_pb_writer_t *w, uint32_t field, uint32_t mask)
+{
+    for (uint32_t value = 0; mask; value++, mask >>= 1) {
+        if (mask & 1) {
+            ea_pb_put_varint_always(w, field, value);
+        }
+    }
+}
+
+static void put_strings(ea_pb_writer_t *w, uint32_t field, char *const *list, size_t max)
+{
+    for (size_t i = 0; i < max && list[i]; i++) {
+        ea_pb_put_string(w, field, list[i]);
+    }
+}
+
 static void encode_list_entity(ea_pb_writer_t *w, const esphome_api_entity_t *e, uint32_t *type)
 {
     ea_pb_put_string(w, 1, e->object_id);
@@ -454,9 +542,7 @@ static void encode_list_entity(ea_pb_writer_t *w, const esphome_api_entity_t *e,
     case EA_SELECT:
         *type = MSG_LIST_ENTITIES_SELECT;
         ea_pb_put_string(w, 5, e->icon);
-        for (size_t i = 0; i < ESPHOME_API_SELECT_MAX_OPTIONS && e->options[i]; i++) {
-            ea_pb_put_string(w, 6, e->options[i]);
-        }
+        put_strings(w, 6, e->options, ESPHOME_API_SELECT_MAX_OPTIONS);
         ea_pb_put_bool(w, 7, e->disabled_by_default);
         ea_pb_put_varint(w, 8, (uint64_t)e->category);
         break;
@@ -467,9 +553,7 @@ static void encode_list_entity(ea_pb_writer_t *w, const esphome_api_entity_t *e,
         }
         ea_pb_put_float(w, 9, e->light->min_mireds);
         ea_pb_put_float(w, 10, e->light->max_mireds);
-        for (size_t i = 0; i < ESPHOME_API_LIGHT_MAX_EFFECTS && e->light->effects[i]; i++) {
-            ea_pb_put_string(w, 11, e->light->effects[i]);
-        }
+        put_strings(w, 11, e->light->effects, ESPHOME_API_LIGHT_MAX_EFFECTS);
         ea_pb_put_bool(w, 13, e->disabled_by_default);
         ea_pb_put_string(w, 14, e->icon);
         ea_pb_put_varint(w, 15, (uint64_t)e->category);
@@ -485,10 +569,86 @@ static void encode_list_entity(ea_pb_writer_t *w, const esphome_api_entity_t *e,
         ea_pb_put_varint(w, 11, (uint64_t)e->category);
         ea_pb_put_bool(w, 12, e->cover->supports_stop);
         break;
+    case EA_VALVE:
+        *type = MSG_LIST_ENTITIES_VALVE;
+        ea_pb_put_string(w, 5, e->icon);
+        ea_pb_put_bool(w, 6, e->disabled_by_default);
+        ea_pb_put_varint(w, 7, (uint64_t)e->category);
+        ea_pb_put_string(w, 8, e->device_class);
+        ea_pb_put_bool(w, 9, e->assumed_state);
+        ea_pb_put_bool(w, 10, e->cover->supports_position);
+        ea_pb_put_bool(w, 11, e->cover->supports_stop);
+        break;
+    case EA_CLIMATE: {
+        const ea_climate_t *cl = e->climate;
+        *type = MSG_LIST_ENTITIES_CLIMATE;
+        /* The booleans repeat feature_flags for clients older than API 1.13. */
+        ea_pb_put_bool(w, 5, cl->features & EA_CLIMATE_CURRENT_TEMPERATURE);
+        ea_pb_put_bool(w, 6, cl->features & (EA_CLIMATE_SUPPORTS_TWO_POINT | EA_CLIMATE_REQUIRES_TWO_POINT));
+        put_mask(w, 7, cl->modes);
+        ea_pb_put_float(w, 8, e->min_value);
+        ea_pb_put_float(w, 9, e->max_value);
+        ea_pb_put_float(w, 10, e->step);
+        ea_pb_put_bool(w, 12, cl->features & EA_CLIMATE_ACTION);
+        put_mask(w, 13, cl->fan_modes);
+        put_mask(w, 14, cl->swing_modes);
+        put_strings(w, 15, cl->custom_fan_modes, ESPHOME_API_CLIMATE_MAX_CUSTOM);
+        put_mask(w, 16, cl->presets);
+        put_strings(w, 17, cl->custom_presets, ESPHOME_API_CLIMATE_MAX_CUSTOM);
+        ea_pb_put_bool(w, 18, e->disabled_by_default);
+        ea_pb_put_string(w, 19, e->icon);
+        ea_pb_put_varint(w, 20, (uint64_t)e->category);
+        ea_pb_put_float(w, 21, cl->current_step);
+        ea_pb_put_bool(w, 22, cl->features & EA_CLIMATE_CURRENT_HUMIDITY);
+        ea_pb_put_bool(w, 23, cl->features & EA_CLIMATE_TARGET_HUMIDITY);
+        ea_pb_put_float(w, 24, cl->min_humidity);
+        ea_pb_put_float(w, 25, cl->max_humidity);
+        ea_pb_put_varint(w, 27, cl->features);
+        break;
+    }
+    case EA_FAN:
+        *type = MSG_LIST_ENTITIES_FAN;
+        ea_pb_put_bool(w, 5, e->fan->supports_oscillation);
+        ea_pb_put_bool(w, 6, e->fan->speed_count > 0);
+        ea_pb_put_bool(w, 7, e->fan->supports_direction);
+        ea_pb_put_int32(w, 8, e->fan->speed_count);
+        ea_pb_put_bool(w, 9, e->disabled_by_default);
+        ea_pb_put_string(w, 10, e->icon);
+        ea_pb_put_varint(w, 11, (uint64_t)e->category);
+        put_strings(w, 12, e->fan->presets, ESPHOME_API_FAN_MAX_PRESETS);
+        break;
+    case EA_LOCK:
+        *type = MSG_LIST_ENTITIES_LOCK;
+        ea_pb_put_string(w, 5, e->icon);
+        ea_pb_put_bool(w, 6, e->disabled_by_default);
+        ea_pb_put_varint(w, 7, (uint64_t)e->category);
+        ea_pb_put_bool(w, 8, e->assumed_state);
+        ea_pb_put_bool(w, 9, e->supports_open);
+        ea_pb_put_bool(w, 10, e->requires_code);
+        ea_pb_put_string(w, 11, e->pattern);
+        break;
+    case EA_TEXT:
+        *type = MSG_LIST_ENTITIES_TEXT;
+        ea_pb_put_string(w, 5, e->icon);
+        ea_pb_put_bool(w, 6, e->disabled_by_default);
+        ea_pb_put_varint(w, 7, (uint64_t)e->category);
+        ea_pb_put_varint(w, 8, (uint64_t)e->min_value);
+        ea_pb_put_varint(w, 9, (uint64_t)e->max_value);
+        ea_pb_put_string(w, 10, e->pattern);
+        ea_pb_put_varint(w, 11, (uint64_t)e->mode);
+        break;
+    case EA_EVENT:
+        *type = MSG_LIST_ENTITIES_EVENT;
+        ea_pb_put_string(w, 5, e->icon);
+        ea_pb_put_bool(w, 6, e->disabled_by_default);
+        ea_pb_put_varint(w, 7, (uint64_t)e->category);
+        ea_pb_put_string(w, 8, e->device_class);
+        put_strings(w, 9, e->options, ESPHOME_API_EVENT_MAX_TYPES);
+        break;
     }
 }
 
-/* Caller holds s_lock. Buttons have no state and never get here. */
+/* Caller holds s_lock. Buttons have no state and never get here; events only after one fired. */
 static void encode_state(ea_pb_writer_t *w, const esphome_api_entity_t *e, uint32_t *type)
 {
     ea_pb_put_fixed32(w, 1, e->key);
@@ -513,9 +673,14 @@ static void encode_state(ea_pb_writer_t *w, const esphome_api_entity_t *e, uint3
         ea_pb_put_float(w, 2, e->has_state ? e->value : 0.0f);
         ea_pb_put_bool(w, 3, !e->has_state);
         break;
+    case EA_EVENT:
+        *type = MSG_EVENT;
+        ea_pb_put_string(w, 2, e->text ? e->text : "");
+        break;
     case EA_TEXT_SENSOR:
     case EA_SELECT:
-        *type = e->type == EA_SELECT ? MSG_SELECT_STATE : MSG_TEXT_SENSOR_STATE;
+    case EA_TEXT:
+        *type = e->type == EA_SELECT ? MSG_SELECT_STATE : e->type == EA_TEXT ? MSG_TEXT_STATE : MSG_TEXT_SENSOR_STATE;
         ea_pb_put_string(w, 2, e->has_state && e->text ? e->text : "");
         ea_pb_put_bool(w, 3, !e->has_state);
         break;
@@ -545,6 +710,47 @@ static void encode_state(ea_pb_writer_t *w, const esphome_api_entity_t *e, uint3
         ea_pb_put_varint(w, 5, (uint64_t)st->operation);
         break;
     }
+    case EA_VALVE:
+        *type = MSG_VALVE_STATE;
+        ea_pb_put_float(w, 2, e->cover->state.position);
+        ea_pb_put_varint(w, 3, (uint64_t)e->cover->state.operation);
+        break;
+    case EA_CLIMATE: {
+        const esphome_api_climate_state_t *st = &e->climate->state;
+        *type = MSG_CLIMATE_STATE;
+        if (!e->has_state) {
+            ea_pb_put_bool(w, 17, true);
+            break;
+        }
+        ea_pb_put_varint(w, 2, (uint64_t)st->mode);
+        ea_pb_put_float(w, 3, st->current_temperature);
+        ea_pb_put_float(w, 4, st->target_temperature);
+        ea_pb_put_float(w, 5, st->target_temperature_low);
+        ea_pb_put_float(w, 6, st->target_temperature_high);
+        ea_pb_put_varint(w, 8, (uint64_t)st->action);
+        ea_pb_put_varint(w, 9, (uint64_t)st->fan_mode);
+        ea_pb_put_varint(w, 10, (uint64_t)st->swing_mode);
+        ea_pb_put_string(w, 11, st->custom_fan_mode);
+        ea_pb_put_varint(w, 12, (uint64_t)st->preset);
+        ea_pb_put_string(w, 13, st->custom_preset);
+        ea_pb_put_float(w, 14, st->current_humidity);
+        ea_pb_put_float(w, 15, st->target_humidity);
+        break;
+    }
+    case EA_FAN: {
+        const esphome_api_fan_state_t *st = &e->fan->state;
+        *type = MSG_FAN_STATE;
+        ea_pb_put_bool(w, 2, st->on);
+        ea_pb_put_bool(w, 3, st->oscillating);
+        ea_pb_put_bool(w, 5, st->reverse);
+        ea_pb_put_int32(w, 6, st->speed_level);
+        ea_pb_put_string(w, 7, st->preset_mode);
+        break;
+    }
+    case EA_LOCK:
+        *type = MSG_LOCK_STATE;
+        ea_pb_put_varint(w, 2, e->has_state ? (uint64_t)e->lock_state : 0); /* 0 is "none" */
+        break;
     case EA_BUTTON:
         break;
     }
@@ -717,6 +923,168 @@ static void handle_cover_command(const uint8_t *data, size_t len)
     }
 }
 
+/* Copies a string field into a fixed buffer, cutting it short if it does not fit. */
+static void field_string(const ea_pb_field_t *f, char *out, size_t cap)
+{
+    size_t n = 0;
+    if (f->wire == EA_WIRE_LEN) {
+        n = f->len < cap - 1 ? f->len : cap - 1;
+        memcpy(out, f->data, n);
+    }
+    out[n] = '\0';
+}
+
+static void handle_valve_command(const uint8_t *data, size_t len)
+{
+    esphome_api_valve_command_t cmd = { 0 };
+    uint32_t key = 0;
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        bool flag = f.wire == EA_WIRE_VARINT && f.value != 0;
+        switch (f.number) {
+        case 1: key = (uint32_t)f.value; break;
+        case 2: cmd.has_position = flag; break;
+        case 3: cmd.position = f.wire == EA_WIRE_FIXED32 ? field_float(&f) : 0.0f; break;
+        case 4: cmd.stop = flag; break;
+        default: break;
+        }
+    }
+    esphome_api_entity_t *e = find_entity(EA_VALVE, key);
+    if (e && e->cb.on_valve) {
+        e->cb.on_valve(e, &cmd, e->ctx);
+    }
+}
+
+static void handle_climate_command(const uint8_t *data, size_t len)
+{
+    esphome_api_climate_command_t cmd = { 0 };
+    uint32_t key = 0;
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        bool flag = f.wire == EA_WIRE_VARINT && f.value != 0;
+        float value = f.wire == EA_WIRE_FIXED32 ? field_float(&f) : 0.0f;
+        switch (f.number) {
+        case 1: key = (uint32_t)f.value; break;
+        case 2: cmd.has_mode = flag; break;
+        case 3: cmd.mode = (esphome_api_climate_mode_t)f.value; break;
+        case 4: cmd.has_target_temperature = flag; break;
+        case 5: cmd.target_temperature = value; break;
+        case 6: cmd.has_target_temperature_low = flag; break;
+        case 7: cmd.target_temperature_low = value; break;
+        case 8: cmd.has_target_temperature_high = flag; break;
+        case 9: cmd.target_temperature_high = value; break;
+        case 12: cmd.has_fan_mode = flag; break;
+        case 13: cmd.fan_mode = (esphome_api_climate_fan_mode_t)f.value; break;
+        case 14: cmd.has_swing_mode = flag; break;
+        case 15: cmd.swing_mode = (esphome_api_climate_swing_mode_t)f.value; break;
+        case 16: cmd.has_custom_fan_mode = flag; break;
+        case 17: field_string(&f, cmd.custom_fan_mode, sizeof(cmd.custom_fan_mode)); break;
+        case 18: cmd.has_preset = flag; break;
+        case 19: cmd.preset = (esphome_api_climate_preset_t)f.value; break;
+        case 20: cmd.has_custom_preset = flag; break;
+        case 21: field_string(&f, cmd.custom_preset, sizeof(cmd.custom_preset)); break;
+        case 22: cmd.has_target_humidity = flag; break;
+        case 23: cmd.target_humidity = value; break;
+        default: break;
+        }
+    }
+    esphome_api_entity_t *e = find_entity(EA_CLIMATE, key);
+    if (e && e->cb.on_climate) {
+        e->cb.on_climate(e, &cmd, e->ctx);
+    }
+}
+
+static void handle_fan_command(const uint8_t *data, size_t len)
+{
+    esphome_api_fan_command_t cmd = { 0 };
+    uint32_t key = 0;
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        bool flag = f.wire == EA_WIRE_VARINT && f.value != 0;
+        switch (f.number) {
+        case 1: key = (uint32_t)f.value; break;
+        case 2: cmd.has_on = flag; break;
+        case 3: cmd.on = flag; break;
+        case 6: cmd.has_oscillating = flag; break;
+        case 7: cmd.oscillating = flag; break;
+        case 8: cmd.has_reverse = flag; break;
+        case 9: cmd.reverse = flag; break;
+        case 10: cmd.has_speed_level = flag; break;
+        case 11: cmd.speed_level = (int)(int32_t)f.value; break;
+        case 12: cmd.has_preset_mode = flag; break;
+        case 13: field_string(&f, cmd.preset_mode, sizeof(cmd.preset_mode)); break;
+        default: break; /* 4 and 5 are the three-speed form dropped in API 1.6 */
+        }
+    }
+    esphome_api_entity_t *e = find_entity(EA_FAN, key);
+    if (e && e->cb.on_fan) {
+        e->cb.on_fan(e, &cmd, e->ctx);
+    }
+}
+
+/* Number of characters in a UTF-8 string. */
+static size_t utf8_length(const char *text)
+{
+    size_t n = 0;
+    for (; *text; text++) {
+        n += ((unsigned char)*text & 0xC0) != 0x80;
+    }
+    return n;
+}
+
+/* Lock and text commands: key, then a number and/or a string. */
+static void handle_string_command(ea_entity_type_t type, const uint8_t *data, size_t len)
+{
+    char text[EA_TEXT_MAX + 1] = "";
+    uint32_t key = 0;
+    uint32_t command = 0;
+    bool has_code = false;
+    ea_pb_reader_t r;
+    ea_pb_field_t f;
+    ea_pb_reader_init(&r, data, len);
+    while (ea_pb_next(&r, &f)) {
+        if (f.number == 1 && f.wire == EA_WIRE_FIXED32) {
+            key = (uint32_t)f.value;
+        } else if (f.number == 2 && f.wire == EA_WIRE_VARINT) {
+            command = (uint32_t)f.value;
+        } else if (f.number == 3 && f.wire == EA_WIRE_VARINT) {
+            has_code = f.value != 0;
+        } else if (f.number == (type == EA_LOCK ? 4u : 2u) && f.wire == EA_WIRE_LEN) {
+            if (f.len > EA_TEXT_MAX) {
+                EA_LOGW("command text of %u bytes is too long, dropped", (unsigned)f.len);
+                return;
+            }
+            field_string(&f, text, sizeof(text));
+        }
+    }
+    esphome_api_entity_t *e = find_entity(type, key);
+    if (!e) {
+        return;
+    }
+    if (type == EA_LOCK) {
+        if (command > ESPHOME_API_LOCK_OPEN || (command == ESPHOME_API_LOCK_OPEN && !e->supports_open)) {
+            EA_LOGW("lock \"%s\": unsupported command %u", e->name, (unsigned)command);
+        } else if (e->cb.on_lock) {
+            /* Clients send the code without setting has_code, so a non-empty code counts too. */
+            e->cb.on_lock(e, (esphome_api_lock_command_t)command, has_code || *text ? text : NULL, e->ctx);
+        }
+        return;
+    }
+    size_t chars = utf8_length(text);
+    if (chars < (size_t)e->min_value || chars > (size_t)e->max_value) {
+        EA_LOGW("text \"%s\": value of %u characters is outside %u..%u", e->name, (unsigned)chars,
+                (unsigned)e->min_value, (unsigned)e->max_value);
+    } else if (e->cb.on_text) {
+        e->cb.on_text(e, text, e->ctx);
+    }
+}
+
 static const char *select_option(const esphome_api_entity_t *e, const char *name, size_t len)
 {
     for (size_t i = 0; i < ESPHOME_API_SELECT_MAX_OPTIONS && e->options[i]; i++) {
@@ -834,7 +1202,9 @@ static void handle_message(ea_conn_t *c, uint32_t type, const uint8_t *data, siz
         uint32_t bit = 1u << (uint32_t)(c - s->conns);
         pthread_mutex_lock(&s_lock);
         for (size_t i = 0; i < s->entity_count; i++) {
-            if (s->entities[i]->type != EA_BUTTON) {
+            if (s->entities[i]->type == EA_EVENT) {
+                s->entities[i]->dirty &= ~bit; /* an event fired before this client came is not for it */
+            } else if (s->entities[i]->type != EA_BUTTON) {
                 s->entities[i]->dirty |= bit;
             }
         }
@@ -862,6 +1232,21 @@ static void handle_message(ea_conn_t *c, uint32_t type, const uint8_t *data, siz
         break;
     case MSG_COVER_COMMAND:
         handle_cover_command(data, len);
+        break;
+    case MSG_VALVE_COMMAND:
+        handle_valve_command(data, len);
+        break;
+    case MSG_CLIMATE_COMMAND:
+        handle_climate_command(data, len);
+        break;
+    case MSG_FAN_COMMAND:
+        handle_fan_command(data, len);
+        break;
+    case MSG_LOCK_COMMAND:
+        handle_string_command(EA_LOCK, data, len);
+        break;
+    case MSG_TEXT_COMMAND:
+        handle_string_command(EA_TEXT, data, len);
         break;
     default:
         /* Log, time, service and other subscriptions are not implemented. */
@@ -1115,7 +1500,8 @@ static void conn_service(ea_conn_t *c, int64_t now)
             if (!(e->dirty & bit)) {
                 continue;
             }
-            if (!e->has_state && (e->type == EA_LIGHT || e->type == EA_COVER)) {
+            if (!e->has_state &&
+                (e->type == EA_LIGHT || e->type == EA_COVER || e->type == EA_FAN || e->type == EA_VALVE)) {
                 e->dirty &= ~bit; /* these cannot say "no state yet", so say nothing */
                 continue;
             }
@@ -1323,6 +1709,21 @@ static void entity_free(esphome_api_entity_t *e)
     }
     free(e->light);
     free(e->cover);
+    if (e->climate) {
+        for (size_t i = 0; i < ESPHOME_API_CLIMATE_MAX_CUSTOM; i++) {
+            free(e->climate->custom_fan_modes[i]);
+            free(e->climate->custom_presets[i]);
+        }
+    }
+    free(e->climate);
+    if (e->fan) {
+        for (size_t i = 0; i < ESPHOME_API_FAN_MAX_PRESETS; i++) {
+            free(e->fan->presets[i]);
+        }
+    }
+    free(e->fan);
+    free(e->pattern);
+    free(e->text);
     if (e->options) {
         for (size_t i = 0; i < ESPHOME_API_SELECT_MAX_OPTIONS; i++) {
             free(e->options[i]);
@@ -1394,6 +1795,26 @@ static esphome_api_entity_t *entity_register(esphome_api_entity_t *e)
     return NULL;
 }
 
+/*
+ * Copies up to max names into dst. With name_cap, names that would not fit a
+ * command buffer of that size are refused. Returns false on failure; the
+ * caller frees the entity, which frees what was copied.
+ */
+static bool copy_strings(char **dst, const char *const *src, size_t max, size_t name_cap)
+{
+    for (size_t i = 0; i < max && src[i]; i++) {
+        if (name_cap && strlen(src[i]) >= name_cap) {
+            EA_LOGE("name \"%s\" is too long (limit %u bytes)", src[i], (unsigned)(name_cap - 1));
+            return false;
+        }
+        dst[i] = strdup(src[i]);
+        if (!dst[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 esphome_api_entity_t *esphome_api_add_sensor(const esphome_api_sensor_config_t *config)
 {
     esphome_api_entity_t *e = config ? entity_new(EA_SENSOR, &config->entity, config->unit_of_measurement) : NULL;
@@ -1456,14 +1877,11 @@ esphome_api_entity_t *esphome_api_add_select(const esphome_api_select_config_t *
         return NULL;
     }
     e->options = calloc(ESPHOME_API_SELECT_MAX_OPTIONS, sizeof(char *));
-    for (size_t i = 0; e->options && i < ESPHOME_API_SELECT_MAX_OPTIONS && config->options[i]; i++) {
-        e->options[i] = strdup(config->options[i]);
-        if (!e->options[i]) {
-            entity_free(e);
-            return NULL;
-        }
+    if (!e->options || !copy_strings(e->options, config->options, ESPHOME_API_SELECT_MAX_OPTIONS, 0)) {
+        entity_free(e);
+        return NULL;
     }
-    if (!e->options || !e->options[0]) {
+    if (!e->options[0]) {
         EA_LOGE("select \"%s\" needs at least one option", e->name);
         entity_free(e);
         return NULL;
@@ -1490,12 +1908,9 @@ esphome_api_entity_t *esphome_api_add_light(const esphome_api_light_config_t *co
     if (!l->color_modes[0]) {
         l->color_modes[0] = ESPHOME_API_COLOR_MODE_ON_OFF;
     }
-    for (size_t i = 0; i < ESPHOME_API_LIGHT_MAX_EFFECTS && config->effects[i]; i++) {
-        l->effects[i] = strdup(config->effects[i]);
-        if (!l->effects[i]) {
-            entity_free(e);
-            return NULL;
-        }
+    if (!copy_strings(l->effects, config->effects, ESPHOME_API_LIGHT_MAX_EFFECTS, 0)) {
+        entity_free(e);
+        return NULL;
     }
     l->min_mireds = config->min_mireds;
     l->max_mireds = config->max_mireds;
@@ -1522,6 +1937,142 @@ esphome_api_entity_t *esphome_api_add_cover(const esphome_api_cover_config_t *co
     e->assumed_state = config->assumed_state;
     e->cb.on_cover = config->on_command;
     e->ctx = config->ctx;
+    return entity_register(e);
+}
+
+esphome_api_entity_t *esphome_api_add_climate(const esphome_api_climate_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_CLIMATE, &config->entity, NULL) : NULL;
+    if (!e) {
+        return NULL;
+    }
+    ea_climate_t *cl = e->climate = calloc(1, sizeof(*cl));
+    if (!cl ||
+        !copy_strings(cl->custom_fan_modes, config->custom_fan_modes, ESPHOME_API_CLIMATE_MAX_CUSTOM,
+                      ESPHOME_API_CLIMATE_NAME_LEN) ||
+        !copy_strings(cl->custom_presets, config->custom_presets, ESPHOME_API_CLIMATE_MAX_CUSTOM,
+                      ESPHOME_API_CLIMATE_NAME_LEN)) {
+        entity_free(e);
+        return NULL;
+    }
+    cl->modes = config->modes ? config->modes : ESPHOME_API_BIT(ESPHOME_API_CLIMATE_MODE_OFF);
+    cl->fan_modes = config->fan_modes;
+    cl->swing_modes = config->swing_modes;
+    cl->presets = config->presets;
+    cl->features = (config->supports_current_temperature ? EA_CLIMATE_CURRENT_TEMPERATURE : 0) |
+                   (config->target == ESPHOME_API_CLIMATE_TARGET_RANGE ? EA_CLIMATE_REQUIRES_TWO_POINT : 0) |
+                   (config->target == ESPHOME_API_CLIMATE_TARGET_SINGLE_AND_RANGE ? EA_CLIMATE_SUPPORTS_TWO_POINT : 0) |
+                   (config->supports_current_humidity ? EA_CLIMATE_CURRENT_HUMIDITY : 0) |
+                   (config->supports_target_humidity ? EA_CLIMATE_TARGET_HUMIDITY : 0) |
+                   (config->supports_action ? EA_CLIMATE_ACTION : 0);
+    e->min_value = config->min_temperature;
+    e->max_value = config->max_temperature;
+    e->step = config->temperature_step;
+    cl->current_step = config->current_temperature_step != 0.0f ? config->current_temperature_step
+                                                                 : config->temperature_step;
+    cl->min_humidity = config->min_humidity;
+    cl->max_humidity = config->max_humidity;
+    cl->state.custom_fan_mode = cl->custom_fan_mode;
+    cl->state.custom_preset = cl->custom_preset;
+    e->cb.on_climate = config->on_command;
+    e->ctx = config->ctx;
+    return entity_register(e);
+}
+
+esphome_api_entity_t *esphome_api_add_fan(const esphome_api_fan_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_FAN, &config->entity, NULL) : NULL;
+    if (!e) {
+        return NULL;
+    }
+    ea_fan_t *fan = e->fan = calloc(1, sizeof(*fan));
+    if (!fan ||
+        !copy_strings(fan->presets, config->preset_modes, ESPHOME_API_FAN_MAX_PRESETS, ESPHOME_API_FAN_PRESET_LEN)) {
+        entity_free(e);
+        return NULL;
+    }
+    fan->speed_count = config->speed_count > 0 ? config->speed_count : 0;
+    fan->supports_oscillation = config->supports_oscillation;
+    fan->supports_direction = config->supports_direction;
+    fan->state.preset_mode = fan->preset;
+    e->cb.on_fan = config->on_command;
+    e->ctx = config->ctx;
+    return entity_register(e);
+}
+
+esphome_api_entity_t *esphome_api_add_lock(const esphome_api_lock_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_LOCK, &config->entity, NULL) : NULL;
+    if (!e) {
+        return NULL;
+    }
+    e->pattern = dup_or_empty(config->code_format);
+    if (!e->pattern) {
+        entity_free(e);
+        return NULL;
+    }
+    e->assumed_state = config->assumed_state;
+    e->supports_open = config->supports_open;
+    e->requires_code = config->requires_code;
+    e->cb.on_lock = config->on_command;
+    e->ctx = config->ctx;
+    return entity_register(e);
+}
+
+esphome_api_entity_t *esphome_api_add_valve(const esphome_api_valve_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_VALVE, &config->entity, NULL) : NULL;
+    if (!e) {
+        return NULL;
+    }
+    ea_cover_t *c = e->cover = calloc(1, sizeof(*c));
+    if (!c) {
+        entity_free(e);
+        return NULL;
+    }
+    c->supports_position = config->supports_position;
+    c->supports_stop = config->supports_stop;
+    e->assumed_state = config->assumed_state;
+    e->cb.on_valve = config->on_command;
+    e->ctx = config->ctx;
+    return entity_register(e);
+}
+
+esphome_api_entity_t *esphome_api_add_text(const esphome_api_text_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_TEXT, &config->entity, NULL) : NULL;
+    if (!e) {
+        return NULL;
+    }
+    e->pattern = dup_or_empty(config->pattern);
+    if (!e->pattern) {
+        entity_free(e);
+        return NULL;
+    }
+    e->min_value = (float)config->min_length;
+    e->max_value = config->max_length ? (float)config->max_length : (float)EA_TEXT_MAX;
+    e->mode = config->mode;
+    e->cb.on_text = config->on_command;
+    e->ctx = config->ctx;
+    return entity_register(e);
+}
+
+esphome_api_entity_t *esphome_api_add_event(const esphome_api_event_config_t *config)
+{
+    esphome_api_entity_t *e = config ? entity_new(EA_EVENT, &config->entity, NULL) : NULL;
+    if (!e) {
+        return NULL;
+    }
+    e->options = calloc(ESPHOME_API_SELECT_MAX_OPTIONS, sizeof(char *));
+    if (!e->options || !copy_strings(e->options, config->event_types, ESPHOME_API_EVENT_MAX_TYPES, 0)) {
+        entity_free(e);
+        return NULL;
+    }
+    if (!e->options[0]) {
+        EA_LOGE("event \"%s\" needs at least one event type", e->name);
+        entity_free(e);
+        return NULL;
+    }
     return entity_register(e);
 }
 
@@ -1626,6 +2177,20 @@ void esphome_api_select_publish(esphome_api_entity_t *select, const char *option
     }
 }
 
+void esphome_api_text_publish(esphome_api_entity_t *text, const char *value)
+{
+    if (text && text->type == EA_TEXT && value) {
+        publish_text(text, value);
+    }
+}
+
+void esphome_api_event_fire(esphome_api_entity_t *event, const char *type)
+{
+    if (event && event->type == EA_EVENT && type && select_option(event, type, strlen(type))) {
+        publish_text(event, type);
+    }
+}
+
 static void publish_text(esphome_api_entity_t *e, const char *text)
 {
     size_t len = strlen(text);
@@ -1677,6 +2242,63 @@ void esphome_api_cover_publish(esphome_api_entity_t *cover, const esphome_api_co
     cover->cover->state = *state;
     cover->has_state = true;
     cover->dirty = UINT32_MAX;
+    pthread_mutex_unlock(&s_lock);
+}
+
+void esphome_api_valve_publish(esphome_api_entity_t *valve, const esphome_api_valve_state_t *state)
+{
+    if (!valve || valve->type != EA_VALVE || !state) {
+        return;
+    }
+    pthread_mutex_lock(&s_lock);
+    valve->cover->state.position = state->position;
+    valve->cover->state.operation = state->operation;
+    valve->has_state = true;
+    valve->dirty = UINT32_MAX;
+    pthread_mutex_unlock(&s_lock);
+}
+
+void esphome_api_climate_publish(esphome_api_entity_t *climate, const esphome_api_climate_state_t *state)
+{
+    if (!climate || climate->type != EA_CLIMATE || !state) {
+        return;
+    }
+    ea_climate_t *cl = climate->climate;
+    pthread_mutex_lock(&s_lock);
+    cl->state = *state;
+    snprintf(cl->custom_fan_mode, sizeof(cl->custom_fan_mode), "%s", state->custom_fan_mode ? state->custom_fan_mode : "");
+    snprintf(cl->custom_preset, sizeof(cl->custom_preset), "%s", state->custom_preset ? state->custom_preset : "");
+    cl->state.custom_fan_mode = cl->custom_fan_mode;
+    cl->state.custom_preset = cl->custom_preset;
+    climate->has_state = true;
+    climate->dirty = UINT32_MAX;
+    pthread_mutex_unlock(&s_lock);
+}
+
+void esphome_api_fan_publish(esphome_api_entity_t *fan, const esphome_api_fan_state_t *state)
+{
+    if (!fan || fan->type != EA_FAN || !state) {
+        return;
+    }
+    ea_fan_t *f = fan->fan;
+    pthread_mutex_lock(&s_lock);
+    f->state = *state;
+    snprintf(f->preset, sizeof(f->preset), "%s", state->preset_mode ? state->preset_mode : "");
+    f->state.preset_mode = f->preset;
+    fan->has_state = true;
+    fan->dirty = UINT32_MAX;
+    pthread_mutex_unlock(&s_lock);
+}
+
+void esphome_api_lock_publish(esphome_api_entity_t *lock, esphome_api_lock_state_t state)
+{
+    if (!lock || lock->type != EA_LOCK) {
+        return;
+    }
+    pthread_mutex_lock(&s_lock);
+    lock->lock_state = state;
+    lock->has_state = true;
+    lock->dirty = UINT32_MAX;
     pthread_mutex_unlock(&s_lock);
 }
 

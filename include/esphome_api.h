@@ -251,6 +251,269 @@ typedef struct {
     void *ctx;
 } esphome_api_select_config_t;
 
+/** Builds a bit mask from enum values, for example ESPHOME_API_BIT(ESPHOME_API_CLIMATE_MODE_HEAT). */
+#define ESPHOME_API_BIT(value) (1u << (value))
+
+/** Values of the climate enums match ESPHome's. */
+typedef enum {
+    ESPHOME_API_CLIMATE_MODE_OFF = 0,
+    ESPHOME_API_CLIMATE_MODE_HEAT_COOL = 1,
+    ESPHOME_API_CLIMATE_MODE_COOL = 2,
+    ESPHOME_API_CLIMATE_MODE_HEAT = 3,
+    ESPHOME_API_CLIMATE_MODE_FAN_ONLY = 4,
+    ESPHOME_API_CLIMATE_MODE_DRY = 5,
+    ESPHOME_API_CLIMATE_MODE_AUTO = 6,
+} esphome_api_climate_mode_t;
+
+typedef enum {
+    ESPHOME_API_CLIMATE_FAN_ON = 0,
+    ESPHOME_API_CLIMATE_FAN_OFF = 1,
+    ESPHOME_API_CLIMATE_FAN_AUTO = 2,
+    ESPHOME_API_CLIMATE_FAN_LOW = 3,
+    ESPHOME_API_CLIMATE_FAN_MEDIUM = 4,
+    ESPHOME_API_CLIMATE_FAN_HIGH = 5,
+    ESPHOME_API_CLIMATE_FAN_MIDDLE = 6,
+    ESPHOME_API_CLIMATE_FAN_FOCUS = 7,
+    ESPHOME_API_CLIMATE_FAN_DIFFUSE = 8,
+    ESPHOME_API_CLIMATE_FAN_QUIET = 9,
+} esphome_api_climate_fan_mode_t;
+
+typedef enum {
+    ESPHOME_API_CLIMATE_SWING_OFF = 0,
+    ESPHOME_API_CLIMATE_SWING_BOTH = 1,
+    ESPHOME_API_CLIMATE_SWING_VERTICAL = 2,
+    ESPHOME_API_CLIMATE_SWING_HORIZONTAL = 3,
+} esphome_api_climate_swing_mode_t;
+
+/** What the device is doing right now, as opposed to the mode it is set to. */
+typedef enum {
+    ESPHOME_API_CLIMATE_ACTION_OFF = 0,
+    ESPHOME_API_CLIMATE_ACTION_COOLING = 2,
+    ESPHOME_API_CLIMATE_ACTION_HEATING = 3,
+    ESPHOME_API_CLIMATE_ACTION_IDLE = 4,
+    ESPHOME_API_CLIMATE_ACTION_DRYING = 5,
+    ESPHOME_API_CLIMATE_ACTION_FAN = 6,
+    ESPHOME_API_CLIMATE_ACTION_DEFROSTING = 7,
+} esphome_api_climate_action_t;
+
+typedef enum {
+    ESPHOME_API_CLIMATE_PRESET_NONE = 0,
+    ESPHOME_API_CLIMATE_PRESET_HOME = 1,
+    ESPHOME_API_CLIMATE_PRESET_AWAY = 2,
+    ESPHOME_API_CLIMATE_PRESET_BOOST = 3,
+    ESPHOME_API_CLIMATE_PRESET_COMFORT = 4,
+    ESPHOME_API_CLIMATE_PRESET_ECO = 5,
+    ESPHOME_API_CLIMATE_PRESET_SLEEP = 6,
+    ESPHOME_API_CLIMATE_PRESET_ACTIVITY = 7,
+} esphome_api_climate_preset_t;
+
+/** Which target temperatures a climate device takes. */
+typedef enum {
+    ESPHOME_API_CLIMATE_TARGET_SINGLE = 0,           /**< target_temperature */
+    ESPHOME_API_CLIMATE_TARGET_RANGE = 1,            /**< target_temperature_low and _high */
+    ESPHOME_API_CLIMATE_TARGET_SINGLE_AND_RANGE = 2, /**< either, depending on the mode */
+} esphome_api_climate_target_t;
+
+#define ESPHOME_API_CLIMATE_MAX_CUSTOM 8
+#define ESPHOME_API_CLIMATE_NAME_LEN 32
+
+/** Temperatures are in °C. Parts the device does not support are ignored. */
+typedef struct {
+    esphome_api_climate_mode_t mode;
+    esphome_api_climate_action_t action;
+    float current_temperature;
+    float target_temperature;
+    float target_temperature_low;
+    float target_temperature_high;
+    esphome_api_climate_fan_mode_t fan_mode;
+    const char *custom_fan_mode; /**< When set, shown instead of fan_mode. Copied when published. */
+    esphome_api_climate_swing_mode_t swing_mode;
+    esphome_api_climate_preset_t preset;
+    const char *custom_preset; /**< When set, shown instead of preset. Copied when published. */
+    float current_humidity;
+    float target_humidity;
+} esphome_api_climate_state_t;
+
+/** Only the parts whose has_ flag is set were requested. */
+typedef struct {
+    bool has_mode;
+    esphome_api_climate_mode_t mode;
+    bool has_target_temperature;
+    float target_temperature;
+    bool has_target_temperature_low;
+    float target_temperature_low;
+    bool has_target_temperature_high;
+    float target_temperature_high;
+    bool has_fan_mode;
+    esphome_api_climate_fan_mode_t fan_mode;
+    bool has_custom_fan_mode;
+    char custom_fan_mode[ESPHOME_API_CLIMATE_NAME_LEN];
+    bool has_swing_mode;
+    esphome_api_climate_swing_mode_t swing_mode;
+    bool has_preset;
+    esphome_api_climate_preset_t preset;
+    bool has_custom_preset;
+    char custom_preset[ESPHOME_API_CLIMATE_NAME_LEN];
+    bool has_target_humidity;
+    float target_humidity;
+} esphome_api_climate_command_t;
+
+/** Runs on the server thread. Report the result with esphome_api_climate_publish(). */
+typedef void (*esphome_api_climate_cb_t)(esphome_api_entity_t *climate, const esphome_api_climate_command_t *command,
+                                         void *ctx);
+
+typedef struct {
+    esphome_api_entity_config_t entity; /**< device_class is not used for climate devices. */
+    uint32_t modes;       /**< Mask of ESPHOME_API_BIT(esphome_api_climate_mode_t). */
+    uint32_t fan_modes;   /**< Mask of ESPHOME_API_BIT(esphome_api_climate_fan_mode_t), 0 for none. */
+    uint32_t swing_modes; /**< Mask of ESPHOME_API_BIT(esphome_api_climate_swing_mode_t), 0 for none. */
+    uint32_t presets;     /**< Mask of ESPHOME_API_BIT(esphome_api_climate_preset_t), 0 for none. */
+    /** Extra fan modes and presets by name, under 32 bytes each; unused slots stay NULL. */
+    const char *custom_fan_modes[ESPHOME_API_CLIMATE_MAX_CUSTOM];
+    const char *custom_presets[ESPHOME_API_CLIMATE_MAX_CUSTOM];
+    esphome_api_climate_target_t target;
+    bool supports_current_temperature;
+    bool supports_current_humidity;
+    bool supports_target_humidity;
+    bool supports_action;
+    float min_temperature;
+    float max_temperature;
+    float temperature_step;         /**< Step of the target temperature, for example 0.5. */
+    float current_temperature_step; /**< Resolution of the current temperature; 0 uses temperature_step. */
+    float min_humidity;
+    float max_humidity;
+    esphome_api_climate_cb_t on_command;
+    void *ctx;
+} esphome_api_climate_config_t;
+
+#define ESPHOME_API_FAN_MAX_PRESETS 8
+#define ESPHOME_API_FAN_PRESET_LEN 32
+
+typedef struct {
+    bool on;
+    bool oscillating;
+    bool reverse;
+    int speed_level;         /**< 1..speed_count */
+    const char *preset_mode; /**< NULL or "" for none. Copied when published. */
+} esphome_api_fan_state_t;
+
+/** Only the parts whose has_ flag is set were requested. */
+typedef struct {
+    bool has_on, on;
+    bool has_oscillating, oscillating;
+    bool has_reverse, reverse;
+    bool has_speed_level;
+    int speed_level;
+    bool has_preset_mode;
+    char preset_mode[ESPHOME_API_FAN_PRESET_LEN];
+} esphome_api_fan_command_t;
+
+/** Runs on the server thread. Report the result with esphome_api_fan_publish(). */
+typedef void (*esphome_api_fan_cb_t)(esphome_api_entity_t *fan, const esphome_api_fan_command_t *command, void *ctx);
+
+typedef struct {
+    esphome_api_entity_config_t entity; /**< device_class is not used for fans. */
+    int speed_count; /**< Number of speed levels; 0 for a fan that is only on or off. */
+    bool supports_oscillation;
+    bool supports_direction;
+    /** Preset names, under 32 bytes each; unused slots stay NULL. */
+    const char *preset_modes[ESPHOME_API_FAN_MAX_PRESETS];
+    esphome_api_fan_cb_t on_command;
+    void *ctx;
+} esphome_api_fan_config_t;
+
+/** Values match ESPHome's LockState. */
+typedef enum {
+    ESPHOME_API_LOCK_STATE_NONE = 0,
+    ESPHOME_API_LOCK_STATE_LOCKED = 1,
+    ESPHOME_API_LOCK_STATE_UNLOCKED = 2,
+    ESPHOME_API_LOCK_STATE_JAMMED = 3,
+    ESPHOME_API_LOCK_STATE_LOCKING = 4,
+    ESPHOME_API_LOCK_STATE_UNLOCKING = 5,
+    ESPHOME_API_LOCK_STATE_OPENING = 6,
+    ESPHOME_API_LOCK_STATE_OPEN = 7,
+} esphome_api_lock_state_t;
+
+typedef enum {
+    ESPHOME_API_LOCK_UNLOCK = 0,
+    ESPHOME_API_LOCK_LOCK = 1,
+    ESPHOME_API_LOCK_OPEN = 2, /**< Unlatch; only sent when supports_open is set. */
+} esphome_api_lock_command_t;
+
+/**
+ * Runs on the server thread. code is NULL unless the client sent one; checking
+ * it is up to the application. Report the result with esphome_api_lock_publish().
+ */
+typedef void (*esphome_api_lock_cb_t)(esphome_api_entity_t *lock, esphome_api_lock_command_t command,
+                                      const char *code, void *ctx);
+
+typedef struct {
+    esphome_api_entity_config_t entity; /**< device_class is not used for locks. */
+    bool assumed_state;
+    bool supports_open;
+    bool requires_code;
+    const char *code_format; /**< Regular expression the code must match, or NULL. */
+    esphome_api_lock_cb_t on_command;
+    void *ctx;
+} esphome_api_lock_config_t;
+
+/** A valve works like a cover without tilt: position 1.0 is fully open. */
+typedef struct {
+    float position;
+    esphome_api_cover_operation_t operation;
+} esphome_api_valve_state_t;
+
+typedef struct {
+    bool has_position;
+    float position;
+    bool stop;
+} esphome_api_valve_command_t;
+
+/** Runs on the server thread. Report progress with esphome_api_valve_publish(). */
+typedef void (*esphome_api_valve_cb_t)(esphome_api_entity_t *valve, const esphome_api_valve_command_t *command,
+                                       void *ctx);
+
+typedef struct {
+    esphome_api_entity_config_t entity;
+    bool assumed_state;
+    bool supports_position;
+    bool supports_stop;
+    esphome_api_valve_cb_t on_command;
+    void *ctx;
+} esphome_api_valve_config_t;
+
+typedef enum {
+    ESPHOME_API_TEXT_MODE_TEXT = 0,
+    ESPHOME_API_TEXT_MODE_PASSWORD = 1,
+} esphome_api_text_mode_t;
+
+/**
+ * Called when Home Assistant sets a text entity. Values outside the configured
+ * length limits are dropped before this is called. Runs on the server thread.
+ * Report the accepted value with esphome_api_text_publish().
+ */
+typedef void (*esphome_api_text_cb_t)(esphome_api_entity_t *text, const char *value, void *ctx);
+
+/** An editable text field, as opposed to the read-only text sensor. */
+typedef struct {
+    esphome_api_entity_config_t entity; /**< device_class is not used for texts. */
+    uint8_t min_length;  /**< In characters. */
+    uint8_t max_length;  /**< In characters; 0 means 255. */
+    const char *pattern; /**< Regular expression Home Assistant checks input against, or NULL. */
+    esphome_api_text_mode_t mode;
+    esphome_api_text_cb_t on_command;
+    void *ctx;
+} esphome_api_text_config_t;
+
+#define ESPHOME_API_EVENT_MAX_TYPES 16
+
+/** A stateless event such as a button's "single_click"; see esphome_api_event_fire(). */
+typedef struct {
+    esphome_api_entity_config_t entity;
+    /** Event type names, copied; unused slots stay NULL. At least one is needed. */
+    const char *event_types[ESPHOME_API_EVENT_MAX_TYPES];
+} esphome_api_event_config_t;
+
 /** Sets the device identity. Call once, before anything else. Returns 0 or -1. */
 int esphome_api_init(const esphome_api_config_t *config);
 
@@ -273,6 +536,12 @@ esphome_api_entity_t *esphome_api_add_text_sensor(const esphome_api_entity_confi
 esphome_api_entity_t *esphome_api_add_select(const esphome_api_select_config_t *config);
 esphome_api_entity_t *esphome_api_add_light(const esphome_api_light_config_t *config);
 esphome_api_entity_t *esphome_api_add_cover(const esphome_api_cover_config_t *config);
+esphome_api_entity_t *esphome_api_add_climate(const esphome_api_climate_config_t *config);
+esphome_api_entity_t *esphome_api_add_fan(const esphome_api_fan_config_t *config);
+esphome_api_entity_t *esphome_api_add_lock(const esphome_api_lock_config_t *config);
+esphome_api_entity_t *esphome_api_add_valve(const esphome_api_valve_config_t *config);
+esphome_api_entity_t *esphome_api_add_text(const esphome_api_text_config_t *config);
+esphome_api_entity_t *esphome_api_add_event(const esphome_api_event_config_t *config);
 
 /**
  * Starts listening and, on ESP-IDF, advertises the device over mDNS. The
@@ -284,7 +553,8 @@ int esphome_api_start(void);
  * State updates. Safe from any thread. Clients get the latest value; several
  * updates in quick succession may be merged into one. Until the first publish
  * an entity is reported as having no state ("unknown" in Home Assistant);
- * lights and covers are not reported at all until then.
+ * lights, covers, fans and valves are not reported at all until then, because
+ * the protocol cannot say "unknown" for them.
  */
 void esphome_api_sensor_publish(esphome_api_entity_t *sensor, float value);
 void esphome_api_binary_sensor_publish(esphome_api_entity_t *binary_sensor, bool state);
@@ -296,6 +566,20 @@ void esphome_api_text_sensor_publish(esphome_api_entity_t *text_sensor, const ch
 void esphome_api_select_publish(esphome_api_entity_t *select, const char *option);
 void esphome_api_light_publish(esphome_api_entity_t *light, const esphome_api_light_state_t *state);
 void esphome_api_cover_publish(esphome_api_entity_t *cover, const esphome_api_cover_state_t *state);
+void esphome_api_climate_publish(esphome_api_entity_t *climate, const esphome_api_climate_state_t *state);
+void esphome_api_fan_publish(esphome_api_entity_t *fan, const esphome_api_fan_state_t *state);
+void esphome_api_lock_publish(esphome_api_entity_t *lock, esphome_api_lock_state_t state);
+void esphome_api_valve_publish(esphome_api_entity_t *valve, const esphome_api_valve_state_t *state);
+/** The text is copied; anything beyond 255 bytes is cut off. */
+void esphome_api_text_publish(esphome_api_entity_t *text, const char *value);
+
+/**
+ * Sends an event to the clients connected right now; type must be one of the
+ * entity's event types. Nothing is stored, so a client that connects later
+ * does not see it. The server sends about every 20 ms, and a second event on
+ * the same entity before the first has gone out replaces it.
+ */
+void esphome_api_event_fire(esphome_api_entity_t *event, const char *type);
 
 /** Number of clients that have completed the hello handshake. */
 int esphome_api_client_count(void);
