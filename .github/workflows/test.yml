@@ -9,7 +9,14 @@ jobs:
     name: Host tests (sanitizers)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout cannot fetch a commit from a repository with SHA-256 objects.
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --quiet --object-format=sha256 .
+          git fetch --quiet --depth 1 "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}" "$GITHUB_REF"
+          git checkout --quiet FETCH_HEAD
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -28,7 +35,14 @@ jobs:
         idf: [v5.5]
         target: [esp32s3, esp32c3]
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout cannot fetch a commit from a repository with SHA-256 objects.
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --quiet --object-format=sha256 .
+          git fetch --quiet --depth 1 "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}" "$GITHUB_REF"
+          git checkout --quiet FETCH_HEAD
       - uses: espressif/esp-idf-ci-action@v1
         with:
           esp_idf_version: ${{ matrix.idf }}
