@@ -1,0 +1,11 @@
+menu "ESPHome API example"
+
+    config EXAMPLE_API_ENCRYPTION_KEY
+        string "API encryption key (base64, empty for none)"
+        default ""
+        help
+            A 32-byte key in base64, as in ESPHome's "api: encryption: key:".
+            Generate one with: openssl rand -base64 32
+            Home Assistant asks for it when the device is added.
+
+endmenu

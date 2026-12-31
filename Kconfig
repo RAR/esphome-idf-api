@@ -1,0 +1,51 @@
+menu "ESPHome native API"
+
+    config ESPHOME_API_MAX_CLIENTS
+        int "Maximum simultaneous clients"
+        range 1 8
+        default 3
+        help
+            Home Assistant uses one connection. Extra slots allow a second
+            client, such as a log viewer or a reconnect that overlaps the old
+            connection. Each slot costs about 2.7 kB of RAM.
+
+    config ESPHOME_API_MAX_ENTITIES
+        int "Maximum number of entities"
+        range 1 256
+        default 32
+
+    config ESPHOME_API_TASK_STACK_SIZE
+        int "Server thread stack size"
+        default 8192 if ESPHOME_API_NOISE
+        default 4096
+        help
+            Command callbacks and the encryption handshake run on this thread.
+
+    config ESPHOME_API_POLL_INTERVAL_MS
+        int "State poll interval (ms)"
+        range 1 1000
+        default 20
+        help
+            Upper bound on the delay between a publish call and the state
+            being written to the socket.
+
+    config ESPHOME_API_MDNS
+        bool "Advertise over mDNS"
+        default y
+        help
+            Initialises mDNS, sets the mDNS hostname to the device name and
+            advertises _esphomelib._tcp so Home Assistant discovers the device.
+            Disable this if the application manages mDNS itself.
+
+    config ESPHOME_API_NOISE
+        bool "Support encrypted connections (Noise)"
+        default y
+        select MBEDTLS_CHACHA20_C
+        select MBEDTLS_POLY1305_C
+        select MBEDTLS_CHACHAPOLY_C
+        help
+            Needed to use esphome_api_config_t.encryption_key. Uses the PSA
+            Crypto API from mbedtls and enables ChaCha20-Poly1305 there.
+            Disabling it saves code size and about 1.5 kB of RAM.
+
+endmenu

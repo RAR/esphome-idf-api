@@ -1,0 +1,65 @@
+/* Platform hooks for ESP-IDF: default MAC address and mDNS advertisement. */
+#include "ea_internal.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_err.h"
+#include "esp_mac.h"
+
+#if CONFIG_ESPHOME_API_MDNS
+#include "mdns.h"
+#endif
+
+void ea_platform_default_mac(char out[18])
+{
+    uint8_t mac[6] = { 0 };
+    esp_efuse_mac_get_default(mac);
+    snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+int ea_platform_mdns_start(const ea_device_t *device)
+{
+#if CONFIG_ESPHOME_API_MDNS
+    esp_err_t err = mdns_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        EA_LOGE("mdns_init failed: %s", esp_err_to_name(err));
+        return -1;
+    }
+    mdns_hostname_set(device->name);
+
+    char mac[13];
+    ea_mac_compact(device->mac_address, mac);
+
+    mdns_txt_item_t txt[9];
+    size_t count = 0;
+    txt[count++] = (mdns_txt_item_t){ "mac", mac };
+    txt[count++] = (mdns_txt_item_t){ "version", device->esphome_version };
+    txt[count++] = (mdns_txt_item_t){ "platform", "ESP32" };
+    txt[count++] = (mdns_txt_item_t){ "network", "wifi" };
+    if (*device->friendly_name) {
+        txt[count++] = (mdns_txt_item_t){ "friendly_name", device->friendly_name };
+    }
+    if (*device->model) {
+        txt[count++] = (mdns_txt_item_t){ "board", device->model };
+    }
+    if (*device->project_name) {
+        txt[count++] = (mdns_txt_item_t){ "project_name", device->project_name };
+        txt[count++] = (mdns_txt_item_t){ "project_version", device->project_version };
+    }
+
+    if (device->encrypted) {
+        /* Tells Home Assistant to ask for the key when the device is added. */
+        txt[count++] = (mdns_txt_item_t){ "api_encryption", "Noise_NNpsk0_25519_ChaChaPoly_SHA256" };
+    }
+
+    err = mdns_service_add(device->name, "_esphomelib", "_tcp", device->port, txt, count);
+    if (err != ESP_OK) {
+        EA_LOGE("mdns_service_add failed: %s", esp_err_to_name(err));
+        return -1;
+    }
+#else
+    (void)device;
+#endif
+    return 0;
+}
